@@ -3,14 +3,14 @@
   "title": "MUSIC4GPU: MUSIC 3+1D viscous hydrodynamics with CUDA and Metal back-ends",
   "description": "<p>MUSIC4GPU adds GPU acceleration (CUDA and Metal) to MUSIC, a 3+1D relativistic second-order viscous hydrodynamics code for heavy-ion collisions. The GPU code is a direct port of the CPU algorithms of MUSIC release 3.1, with the same equations and numerical scheme; it adds no new physics.</p><p>When referring to MUSIC, please cite B. Schenke, S. Jeon, C. Gale, Phys. Rev. C 82, 014903 (2010); B. Schenke, S. Jeon, C. Gale, Phys. Rev. Lett. 106, 042301 (2011); J.-F. Paquet et al., Phys. Rev. C 93, 044906 (2016). The freeze-out surface is found by Cornelius: P. Huovinen and H. Petersen, Eur. Phys. J. A 48, 171 (2012).</p>",
   "creators": [
+    {"name": "Putschke, Joern"},
     {"name": "Schenke, Björn"},
     {"name": "Jeon, Sangyong"},
     {"name": "Gale, Charles"},
     {"name": "Paquet, Jean-François"},
     {"name": "Shen, Chun"},
     {"name": "Denicol, Gabriel S."},
-    {"name": "Luzum, Matthew"},
-    {"name": "Putschke, Joern"}
+    {"name": "Luzum, Matthew"}
   ],
   "license": "gpl-2.0-or-later",
   "access_right": "open",

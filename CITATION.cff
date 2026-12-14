@@ -11,6 +11,8 @@ abstract: >-
   release 3.1, with the same equations and numerical scheme; it adds no new
   physics.
 authors:
+  - given-names: Joern
+    family-names: Putschke
   - given-names: Björn
     family-names: Schenke
   - given-names: Sangyong
@@ -25,8 +27,6 @@ authors:
     family-names: Denicol
   - given-names: Matthew
     family-names: Luzum
-  - given-names: Joern
-    family-names: Putschke
 version: 1.4.1gpu
 date-released: "2026-12-14"
 license: GPL-2.0-or-later
