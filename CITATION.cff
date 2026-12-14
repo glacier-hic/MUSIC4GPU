@@ -1,0 +1,116 @@
+cff-version: 1.2.0
+message: >-
+  If you use MUSIC4GPU, please cite this software (the GPU port, version
+  below) and the MUSIC papers listed under references.
+type: software
+title: "MUSIC4GPU: MUSIC 3+1D viscous hydrodynamics with CUDA and Metal back-ends"
+abstract: >-
+  MUSIC4GPU adds GPU acceleration (CUDA and Metal) to MUSIC, a 3+1D
+  relativistic second-order viscous hydrodynamics code for heavy-ion
+  collisions. The GPU code is a direct port of the CPU algorithms of MUSIC
+  release 3.1, with the same equations and numerical scheme; it adds no new
+  physics.
+authors:
+  - given-names: Björn
+    family-names: Schenke
+  - given-names: Sangyong
+    family-names: Jeon
+  - given-names: Charles
+    family-names: Gale
+  - given-names: Jean-François
+    family-names: Paquet
+  - given-names: Chun
+    family-names: Shen
+  - given-names: Gabriel S.
+    family-names: Denicol
+  - given-names: Matthew
+    family-names: Luzum
+  - given-names: Joern
+    family-names: Putschke
+version: 1.4.1gpu
+date-released: "2026-12-14"
+license: GPL-2.0-or-later
+repository-code: "https://github.com/glacier-hic/MUSIC4GPU"
+url: "https://github.com/MUSIC-fluid/MUSIC"
+keywords:
+  - relativistic hydrodynamics
+  - heavy-ion collisions
+  - quark-gluon plasma
+  - GPU
+  - CUDA
+  - Metal
+references:
+  - type: article
+    title: "(3+1)D hydrodynamic simulation of relativistic heavy-ion collisions"
+    authors:
+      - given-names: Björn
+        family-names: Schenke
+      - given-names: Sangyong
+        family-names: Jeon
+      - given-names: Charles
+        family-names: Gale
+    journal: Physical Review C
+    volume: 82
+    start: "014903"
+    year: 2010
+    doi: 10.1103/PhysRevC.82.014903
+    identifiers:
+      - type: other
+        value: "arXiv:1004.1408"
+  - type: article
+    title: "Elliptic and triangular flow in event-by-event (3+1)D viscous hydrodynamics"
+    authors:
+      - given-names: Björn
+        family-names: Schenke
+      - given-names: Sangyong
+        family-names: Jeon
+      - given-names: Charles
+        family-names: Gale
+    journal: Physical Review Letters
+    volume: 106
+    start: "042301"
+    year: 2011
+    doi: 10.1103/PhysRevLett.106.042301
+    identifiers:
+      - type: other
+        value: "arXiv:1009.3244"
+  - type: article
+    title: "Production of photons in relativistic heavy-ion collisions"
+    authors:
+      - given-names: Jean-François
+        family-names: Paquet
+      - given-names: Chun
+        family-names: Shen
+      - given-names: Gabriel S.
+        family-names: Denicol
+      - given-names: Matthew
+        family-names: Luzum
+      - given-names: Björn
+        family-names: Schenke
+      - given-names: Sangyong
+        family-names: Jeon
+      - given-names: Charles
+        family-names: Gale
+    journal: Physical Review C
+    volume: 93
+    start: "044906"
+    year: 2016
+    doi: 10.1103/PhysRevC.93.044906
+    identifiers:
+      - type: other
+        value: "arXiv:1509.06738"
+  - type: article
+    title: "Particlization in hybrid models"
+    authors:
+      - given-names: Pasi
+        family-names: Huovinen
+      - given-names: Hannah
+        family-names: Petersen
+    journal: The European Physical Journal A
+    volume: 48
+    start: "171"
+    year: 2012
+    doi: 10.1140/epja/i2012-12171-9
+    identifiers:
+      - type: other
+        value: "arXiv:1206.3371"
