@@ -1,0 +1,38 @@
+{
+  "upload_type": "software",
+  "title": "MUSIC4GPU: MUSIC 3+1D viscous hydrodynamics with CUDA and Metal back-ends",
+  "description": "<p>MUSIC4GPU adds GPU acceleration (CUDA and Metal) to MUSIC, a 3+1D relativistic second-order viscous hydrodynamics code for heavy-ion collisions. The GPU code is a direct port of the CPU algorithms of MUSIC release 3.1, with the same equations and numerical scheme; it adds no new physics.</p><p>When referring to MUSIC, please cite B. Schenke, S. Jeon, C. Gale, Phys. Rev. C 82, 014903 (2010); B. Schenke, S. Jeon, C. Gale, Phys. Rev. Lett. 106, 042301 (2011); J.-F. Paquet et al., Phys. Rev. C 93, 044906 (2016). The freeze-out surface is found by Cornelius: P. Huovinen and H. Petersen, Eur. Phys. J. A 48, 171 (2012).</p>",
+  "creators": [
+    {"name": "Schenke, Björn"},
+    {"name": "Jeon, Sangyong"},
+    {"name": "Gale, Charles"},
+    {"name": "Paquet, Jean-François"},
+    {"name": "Shen, Chun"},
+    {"name": "Denicol, Gabriel S."},
+    {"name": "Luzum, Matthew"},
+    {"name": "Putschke, Joern"}
+  ],
+  "license": "gpl-2.0-or-later",
+  "access_right": "open",
+  "keywords": [
+    "relativistic hydrodynamics",
+    "heavy-ion collisions",
+    "quark-gluon plasma",
+    "GPU",
+    "CUDA",
+    "Metal"
+  ],
+  "related_identifiers": [
+    {"identifier": "10.1103/PhysRevC.82.014903", "relation": "references", "scheme": "doi", "resource_type": "publication-article"},
+    {"identifier": "10.1103/PhysRevLett.106.042301", "relation": "references", "scheme": "doi", "resource_type": "publication-article"},
+    {"identifier": "10.1103/PhysRevC.93.044906", "relation": "references", "scheme": "doi", "resource_type": "publication-article"},
+    {"identifier": "10.1140/epja/i2012-12171-9", "relation": "references", "scheme": "doi", "resource_type": "publication-article"},
+    {"identifier": "https://github.com/MUSIC-fluid/MUSIC", "relation": "isDerivedFrom", "scheme": "url", "resource_type": "software"}
+  ],
+  "references": [
+    "B. Schenke, S. Jeon, C. Gale, \"(3+1)D hydrodynamic simulation of relativistic heavy-ion collisions\", Phys. Rev. C 82, 014903 (2010), doi:10.1103/PhysRevC.82.014903, arXiv:1004.1408",
+    "B. Schenke, S. Jeon, C. Gale, \"Elliptic and triangular flow in event-by-event (3+1)D viscous hydrodynamics\", Phys. Rev. Lett. 106, 042301 (2011), doi:10.1103/PhysRevLett.106.042301, arXiv:1009.3244",
+    "J.-F. Paquet, C. Shen, G. S. Denicol, M. Luzum, B. Schenke, S. Jeon, C. Gale, \"Production of photons in relativistic heavy-ion collisions\", Phys. Rev. C 93, 044906 (2016), doi:10.1103/PhysRevC.93.044906, arXiv:1509.06738",
+    "P. Huovinen, H. Petersen, \"Particlization in hybrid models\", Eur. Phys. J. A 48, 171 (2012), doi:10.1140/epja/i2012-12171-9, arXiv:1206.3371"
+  ]
+}
