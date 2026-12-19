@@ -1,8 +1,8 @@
 // The freeze-out surface on the GPU (Metal: FreezeoutGPU.mm, CUDA:
 // FreezeoutGPU_cuda.cu): Evolve::FindFreezeOutSurface_Cornelius between the
 // previously checked step and the current one, for one e_fo, without charges
-// and without the vorticity output.  The default (MUSIC's
-// freeze_out_surface_gpu 1); 0 keeps the CPU search.  Kernels:
+// and without the vorticity output.  Opt-in (MUSIC's
+// freeze_out_surface_gpu 1); 0, the default, keeps the CPU search.  Kernels:
 // freezeout_kernels.h.  Plain C++ interface (no Metal or CUDA types).
 #pragma once
 

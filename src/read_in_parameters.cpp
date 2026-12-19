@@ -378,9 +378,9 @@ InitData read_in_parameters(std::string input_file) {
     parameter_list.freeze_out_surface =
         (getParameter(input_file, "freeze_out_surface", 1));
     // freeze_out_surface_gpu: 1 finds the surface on the GPU where the run
-    // allows it (default, GPU builds); 0 on the CPU (see data.h)
+    // allows it (opt-in, GPU builds); 0 (default) on the CPU (see data.h)
     parameter_list.freeze_out_surface_gpu =
-        (getParameter(input_file, "freeze_out_surface_gpu", 1));
+        (getParameter(input_file, "freeze_out_surface_gpu", 0));
     // freeze_out_method:
     // 2: Schenke's more complex method
     // 4: Cornelius
