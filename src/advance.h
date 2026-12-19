@@ -18,6 +18,7 @@
 #include "gpu/GPUGrid.h"
 #include "gpu/MetalPipelines.h"
 #include "gpu/StringSourceGPU.h"
+#include "gpu/FreezeoutGPU.h"
 #include "gpu/gpu_types.h"
 // Shared alias so the GPU dispatch logic in advance.cpp is back-end agnostic.
 using GPUPipelines = MetalPipelines;
@@ -25,6 +26,7 @@ using GPUPipelines = MetalPipelines;
 #include "gpu/GPUGrid.h"
 #include "gpu/CUDAPipelines.h"
 #include "gpu/StringSourceGPU.h"
+#include "gpu/FreezeoutGPU.h"
 #include "gpu/gpu_types.h"
 using GPUPipelines = CUDAPipelines;
 #endif
@@ -157,6 +159,8 @@ class Advance {
     bool       string_source_on_gpu(double tau_rk, double tauRkFactor,
                                     int Nx, int Ny, int Neta, float* out);
     std::unique_ptr<StringSourceGPU> string_gpu_;
+    std::unique_ptr<FreezeoutGPU> freezeout_gpu_;
+    bool freezeout_gpu_tried_ = false;
     StringSourcePack                 string_pack_;
     bool                             string_gpu_off_ = false;
     // MUSIC_STRING_GPU_CHECK=1: every GPU fill compared with the CPU's loop
@@ -246,6 +250,13 @@ class Advance {
     //       listed cells, of snap_curr into curr and of `kept` (unless null)
     //       into kept_into
     bool copy_state_to(Fields *prev, Fields &curr);
+    // The freeze-out surface between `kept` (keep_state's copy of the
+    // previously checked step) and snap_curr, on the GPU (FreezeoutGPU::find,
+    // cells appended to `out`).  Only while gpu_owns_state(); false if the
+    // GPU search is not there or did not do this check (see FreezeoutGPU.h).
+    bool freezeout_surface_gpu(const void* kept, const GPUFreezeoutParams &p,
+                               std::vector<SurfaceCell> &out,
+                               FreezeoutGPUResult &r);
     bool copy_epsilon_to(Fields &curr);
     bool keep_state(void* &state);
     bool gather_cells(const void* kept, const std::vector<int> &cells,

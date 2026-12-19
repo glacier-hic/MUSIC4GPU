@@ -100,6 +100,9 @@ public:
     // synchronize, read_state copies a state to host memory.
     static size_t state_floats(const GPUGrid& gpu);
     void* alloc_state(size_t floats);
+    // The MTLBuffer (as void*) whose contents a state of alloc_state is, for
+    // kernels that read it (FreezeoutGPU); nullptr for another pointer.
+    void* state_buffer(const void* state) const;
     void  free_state(void* state);
     bool  save_snapshots(GPUGrid& gpu, void* state);
     bool  restore_snapshots(GPUGrid& gpu, const void* state);

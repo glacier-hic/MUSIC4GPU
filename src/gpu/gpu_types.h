@@ -241,4 +241,52 @@ struct StringSourceParams {
     float pad2;
 };
 
+// The freeze-out surface on the GPU (FreezeoutGPU, kernels fo_classify,
+// fo_cornelius, fo_write in freezeout_kernels.h): Evolve's
+// FindFreezeOutSurface_Cornelius_XY between the previously checked step
+// (`kept`, a copy of that step's snapshot) and snap_curr.  The cubes are
+// listed as the CPU visits them: eta slice, then ix, then iy (cube q =
+// (slice * ncx + cx) * ncy + cy, ix = cx * fac_x, iy = cy * fac_y).
+// eps_below / eps_above are the floats next to e_fo (a double) on either
+// side, so the crossing test on the floats is the CPU's test on the floats
+// as doubles; Cornelius runs in float at eps_fo = (float)e_fo, a corner equal
+// to it moved to eq_replace (the side the double test sees it on).  One
+// surface cell is FO_CELL_FLOATS floats in SurfaceCell's layout.
+#define FO_CELL_FLOATS 32
+#define FO_MAX_ELEMENTS 10
+struct GPUFreezeoutParams {
+    int   nx;
+    int   ny;
+    int   neta;
+    int   fac_x;
+    int   fac_y;
+    int   ncx;
+    int   ncy;
+    int   nslices;
+    int   n_cubes;        // the listed (crossed) cubes
+    int   pad0;
+    float eps_fo;
+    float eps_below;
+    float eps_above;
+    float eq_replace;
+    float dtau;           // Cornelius' lattice: DTAU, DX, DY, DETA
+    float dx;
+    float dy;
+    float deta;
+    float tau;            // the current step
+    float x0;             // x of ix = 0: -x_size/2; y0, eta0 likewise
+    float y0;
+    float eta0;
+    float delta_x;        // the grid's steps
+    float delta_y;
+    float delta_eta;
+    float hbarc;
+    float e_out;          // the cells' e, T, P, mu_B, mu_Q, mu_S [GeV, GeV/fm^3]
+    float T_out;
+    float P_out;
+    float muB_out;
+    float muQ_out;
+    float muS_out;
+};
+
 #endif // MUSIC_GPU_TYPES_H
