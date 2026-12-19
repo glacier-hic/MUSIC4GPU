@@ -1083,6 +1083,7 @@ int Evolve::EvolveIt(Fields &arenaFieldsPrev, Fields &arenaFieldsCurr,
     } else {
         music_message.warning("Maximum allowed time reached.");
     }
+    freezeout_gpu_check_report();   // MUSIC_FREEZEOUT_GPU_CHECK=1 only
     bench::dump();   // no-op unless MUSIC_PROFILE=1
     return 1;
 }
@@ -1399,6 +1400,7 @@ void Evolve::freezeout_store_step(FreezeoutSteps &fo, Fields &prev,
         store_previous_step_for_freezeout(curr, dst);
         if (dst_prev) store_previous_step_for_freezeout(prev, *dst_prev);
     }
+    fo.last_e_on_host = true;
     fo.k ^= 1;
 }
 
@@ -1412,6 +1414,24 @@ int Evolve::freezeout_check(FreezeoutSteps &fo, double tau, Fields &prev,
     const unsigned char* visit = nullptr;
     bool kept_now = false;
 #ifdef MUSIC_USE_GPU
+    if (advance.gpu_owns_state() && fo.kept_on_gpu && freezeout_surface_on_gpu()) {
+        int frozen_gpu = 0;
+        if (freezeout_check_gpu(fo, tau, curr, frozen_gpu)) {
+            fo.k ^= 1;
+            return frozen_gpu;
+        }
+    }
+    // the CPU's search reads e of the previous check on the host; after a
+    // check on the GPU it is only in the kept copy
+    if (advance.gpu_owns_state() && fo.kept_on_gpu && !fo.last_e_on_host) {
+        if (!advance.copy_kept_to(fo.gpu_state, last)) {
+            music_message << "Freeze-out: the previous step is not "
+                          << "readable from the GPU.";
+            music_message.flush("error");
+            exit(1);
+        }
+        fo.last_e_on_host = true;
+    }
     if (advance.gpu_owns_state()) {
         if (freezeout_gather() && advance.copy_epsilon_to(now)) {
             freezeout_cubes_to_visit(fo, now, last);
@@ -1454,9 +1474,296 @@ int Evolve::freezeout_check(FreezeoutSteps &fo, double tau, Fields &prev,
 #ifdef MUSIC_USE_GPU
     if (visit && !kept_now) advance.copy_state_to(nullptr, now);
 #endif
+    fo.last_e_on_host = true;
     fo.k ^= 1;
     return frozen;
 }
+
+//! freeze_out_surface_gpu 1 and a run the GPU search does as the CPU's
+bool Evolve::freezeout_surface_on_gpu() {
+    if (DATA.freeze_out_surface_gpu != 1) return false;
+    const char* why = nullptr;
+    if (!DATA.surface_in_memory) why = "the surface is written to files";
+    else if (DATA.boost_invariant) why = "the run is boost invariant";
+    else if (DATA.output_vorticity != 0) why = "the vorticity is written";
+    else if (epsFO_list.size() != 1) why = "there are several e_fo";
+    else if (DATA.turn_on_rhob != 0 || DATA.turn_on_QS != 0)
+        why = "the run has charges";
+    else if (!freezeout_gather()) why = "MUSIC_FREEZEOUT_GATHER=0";
+    if (why) {
+        static bool told = false;
+        if (!told) {
+            told = true;
+            music_message << "freeze_out_surface_gpu 1, but " << why
+                          << ": the freeze-out surface is found on the CPU";
+            music_message.flush("info");
+        }
+        return false;
+    }
+    return true;
+}
+
+#ifdef MUSIC_USE_GPU
+//! FindFreezeOutSurface_Cornelius on the GPU, between the kept copy of the
+//! previously checked step and the current one; the surface cells are
+//! appended to surfaceCellVec_ in the CPU's order.  false: not done (then
+//! nothing was appended and the CPU does the check)
+bool Evolve::freezeout_check_gpu(FreezeoutSteps &fo, double tau, Fields &curr,
+                                 int &frozen) {
+    static const bool check = [] {
+        const char* e = getenv("MUSIC_FREEZEOUT_GPU_CHECK");
+        return e && strcmp(e, "1") == 0;
+    }();
+    const int nx = curr.nX();
+    const int ny = curr.nY();
+    const int neta = curr.nEta();
+    const int fac_x = DATA.fac_x;
+    const int fac_y = DATA.fac_y;
+    const double epsFO = epsFO_list[0]/hbarc;   // 1/fm^4
+    const double DTAU = (dtau_check_override_ > 0.) ? dtau_check_override_
+                                                    : DATA.facTau*DATA.delta_tau;
+    const double DX = fac_x*DATA.delta_x;
+    const double DY = fac_y*DATA.delta_y;
+    const double DETA = DATA.delta_eta;
+    GPUFreezeoutParams p{};
+    p.nx = nx;
+    p.ny = ny;
+    p.neta = neta;
+    p.fac_x = fac_x;
+    p.fac_y = fac_y;
+    p.ncx = (nx - fac_x > 0) ? (nx - fac_x + fac_x - 1)/fac_x : 0;
+    p.ncy = (ny - fac_y > 0) ? (ny - fac_y + fac_y - 1)/fac_y : 0;
+    p.nslices = std::max(neta - 1, 0);
+    // the floats next to e_fo: the CPU's test (e - e_fo)*(e' - e_fo) > 0 on
+    // the floats as doubles is a comparison with these
+    const float f = static_cast<float>(epsFO);
+    const float up = std::nextafter(f, INFINITY);
+    const float down = std::nextafter(f, -INFINITY);
+    p.eps_fo = f;
+    p.eps_above = (static_cast<double>(f) > epsFO) ? f : up;
+    p.eps_below = (static_cast<double>(f) < epsFO) ? f : down;
+    p.eq_replace = (static_cast<double>(f) > epsFO) ? up
+                 : (static_cast<double>(f) < epsFO) ? down : f;
+    p.dtau = static_cast<float>(DTAU);
+    p.dx = static_cast<float>(DX);
+    p.dy = static_cast<float>(DY);
+    p.deta = static_cast<float>(DETA);
+    p.tau = static_cast<float>(tau);
+    p.x0 = static_cast<float>(-DATA.x_size/2.0);
+    p.y0 = static_cast<float>(-DATA.y_size/2.0);
+    p.eta0 = static_cast<float>(-DATA.eta_size/2.0);
+    p.delta_x = static_cast<float>(DATA.delta_x);
+    p.delta_y = static_cast<float>(DATA.delta_y);
+    p.delta_eta = static_cast<float>(DATA.delta_eta);
+    p.hbarc = static_cast<float>(hbarc);
+    // no charges: e, T, mu and P at e_fo are those of every cell
+    const double TFO = eos.get_temperature(epsFO, 0., 0., 0.);
+    if (TFO < 0) {
+        music_message << "TFO=" << TFO << "<0. ERROR. exiting.";
+        music_message.flush("error");
+        exit(1);
+    }
+    const double muB = eos.get_muB(epsFO, 0., 0., 0.);
+    const double muS = eos.get_muS(epsFO, 0., 0., 0.);
+    const double muQ = eos.get_muQ(epsFO, 0., 0., 0.);
+    const double pressure = eos.get_pressure(epsFO, 0., 0., 0.);
+    p.e_out = static_cast<float>(epsFO*hbarc);
+    p.T_out = static_cast<float>(TFO*hbarc);
+    p.P_out = static_cast<float>(pressure*hbarc);
+    p.muB_out = static_cast<float>(muB*hbarc);
+    p.muQ_out = static_cast<float>(muQ*hbarc);
+    p.muS_out = static_cast<float>(muS*hbarc);
+
+    const size_t before = surfaceCellVec_.size();
+    FreezeoutGPUResult r;
+    const bool ok = advance.freezeout_surface_gpu(fo.gpu_state, p,
+                                                  surfaceCellVec_, r);
+    if (r.nonfinite > 0) {
+        static bool warned_nonfinite = false;
+        if (!warned_nonfinite) {
+            music_message << "[freeze-out] skipping cell with non-finite "
+                             "energy density (likely fp32 GPU instability "
+                             "at the dilute edge); compare with "
+                             "MUSIC_FORCE_CPU=1.";
+            music_message.flush("warning");
+            warned_nonfinite = true;
+        }
+    }
+    if (r.boundary > 0) {
+        music_message << "Freeze-out cell at the boundary! "
+                      << "The grid is too small!";
+        music_message.flush("error");
+        DATA.reRunHydro = true;
+        frozen = 0;
+        return true;
+    }
+    if (!ok) {
+        if (r.failed > 0) {
+            fo_gpu_check_.gpu_checks_failed++;
+            music_message << "Freeze-out on the GPU: Cornelius in float failed "
+                          << "in " << r.failed << " cubes at tau = " << tau
+                          << " fm/c; this check is done on the CPU.";
+            music_message.flush("info");
+        }
+        surfaceCellVec_.resize(before);
+        return false;
+    }
+    // the CPU's checks of the normals' size
+    for (size_t i = before; i < surfaceCellVec_.size(); i++) {
+        const float* s = surfaceCellVec_[i].d3sigma_mu;
+        if (std::abs(s[0]) > (DX*DY*DETA+0.01)) {
+            music_message << "problem: volume in tau direction "
+                          << std::abs(s[0]) << "  > DX*DY*DETA = " << DX*DY*DETA;
+            music_message.flush("warning");
+        }
+        if (std::abs(s[1]) > (DTAU*DY*DETA+0.01)) {
+            music_message << "problem: volume in x direction "
+                          << std::abs(s[1]) << "  > DTAU*DY*DETA = " << DTAU*DY*DETA;
+            music_message.flush("warning");
+        }
+        if (std::abs(s[2]) > (DX*DTAU*DETA+0.01)) {
+            music_message << "problem: volume in y direction "
+                          << std::abs(s[2]) << "  > DX*DTAU*DETA = " << DX*DTAU*DETA;
+            music_message.flush("warning");
+        }
+        if (std::abs(s[3]) > (DX*DY*DTAU+0.01)) {
+            music_message << "problem: volume in eta direction "
+                          << std::abs(s[3]) << "  > DX*DY*DTAU = " << DX*DY*DTAU;
+            music_message.flush("warning");
+        }
+    }
+    Fields &now  = fo.curr[fo.k];
+    Fields &last = fo.curr[fo.k ^ 1];
+    bool host_has_now = false;
+    if (check) {
+        // the CPU's search over every cube of the same two steps
+        if (advance.copy_state_to(nullptr, now)
+                && advance.copy_kept_to(fo.gpu_state, last)) {
+            std::vector<SurfaceCell> gpu(surfaceCellVec_.begin() + before,
+                                         surfaceCellVec_.end());
+            surfaceCellVec_.resize(before);
+            FindFreezeOutSurface_Cornelius(tau, now, now, last, last, nullptr);
+            std::vector<SurfaceCell> cpu(surfaceCellVec_.begin() + before,
+                                         surfaceCellVec_.end());
+            surfaceCellVec_.resize(before);
+            surfaceCellVec_.insert(surfaceCellVec_.end(), gpu.begin(), gpu.end());
+            freezeout_gpu_compare(gpu, cpu, tau);
+            host_has_now = true;
+        }
+    }
+    frozen = (r.intersections > 0) ? 0 : 1;
+    // this step is the one the next check compares with
+    fo.kept_on_gpu = advance.keep_state(fo.gpu_state);
+    if (!fo.kept_on_gpu && !host_has_now) {
+        advance.copy_state_to(nullptr, now);
+        host_has_now = true;
+    }
+    fo.last_e_on_host = host_has_now;
+    return true;
+}
+
+void Evolve::freezeout_gpu_compare(const std::vector<SurfaceCell> &gpu,
+                                   const std::vector<SurfaceCell> &cpu,
+                                   double tau) {
+    FreezeoutGPUCheck &c = fo_gpu_check_;
+    c.checks++;
+    c.cells_gpu += static_cast<long>(gpu.size());
+    c.cells_cpu += static_cast<long>(cpu.size());
+    auto finite = [](const SurfaceCell &s) {
+        const float* f = reinterpret_cast<const float*>(&s);
+        for (size_t k = 0; k < sizeof(SurfaceCell)/sizeof(float); k++)
+            if (!std::isfinite(f[k])) return false;
+        return true;
+    };
+    auto sums = [&](const std::vector<SurfaceCell> &v, double *sigma,
+                    double &udsigma, long &nonfinite) {
+        for (const auto &s : v) {
+            if (!finite(s)) { nonfinite++; continue; }
+            for (int d = 0; d < 4; d++) sigma[d] += s.d3sigma_mu[d];
+            for (int d = 0; d < 4; d++) c.sum_abs_sigma[d] += std::abs(s.d3sigma_mu[d]);
+            const double t = s.xmu[0];
+            udsigma += t*(s.d3sigma_mu[0]*s.umu[0] + s.d3sigma_mu[1]*s.umu[1]
+                          + s.d3sigma_mu[2]*s.umu[2]
+                          + s.d3sigma_mu[3]*s.umu[3]/t);
+        }
+    };
+    sums(cpu, c.sum_sigma_cpu, c.sum_udsigma_cpu, c.nonfinite_cpu);
+    sums(gpu, c.sum_sigma_gpu, c.sum_udsigma_gpu, c.nonfinite_gpu);
+    // the energy through the surface, tau (T^{tau mu} dsigma_mu) with
+    // T = (e + P) u u + P g + pi, g = diag(-1, 1, 1, 1), u^eta = u[3]/tau
+    auto energy = [&](const std::vector<SurfaceCell> &v) {
+        double E = 0.;
+        for (const auto &s : v) {
+            if (!finite(s)) continue;
+            const double t = s.xmu[0];
+            const double ud = s.d3sigma_mu[0]*s.umu[0] + s.d3sigma_mu[1]*s.umu[1]
+                              + s.d3sigma_mu[2]*s.umu[2] + s.d3sigma_mu[3]*s.umu[3]/t;
+            const double pid = s.shear_pi[0]*s.d3sigma_mu[0] + s.shear_pi[1]*s.d3sigma_mu[1]
+                               + s.shear_pi[2]*s.d3sigma_mu[2]
+                               + s.shear_pi[3]*s.d3sigma_mu[3]/t;
+            E += t*((s.energy_density + s.pressure + s.bulk_Pi)*s.umu[0]*ud
+                    - (s.pressure + s.bulk_Pi)*s.d3sigma_mu[0] + pid);
+        }
+        return E;
+    };
+    c.energy_cpu += energy(cpu);
+    c.energy_gpu += energy(gpu);
+    if (gpu.size() != cpu.size()) {
+        music_message << "[freeze-out GPU check] tau = " << tau << " fm/c: "
+                      << gpu.size() << " cells on the GPU, " << cpu.size()
+                      << " on the CPU";
+        music_message.flush("info");
+        return;
+    }
+    c.same_count++;
+    for (size_t i = 0; i < gpu.size(); i++) {
+        const SurfaceCell &a = gpu[i], &b = cpu[i];
+        if (!finite(a) || !finite(b)) continue;
+        for (int d = 0; d < 4; d++) {
+            c.max_dx = std::max(c.max_dx, double(std::abs(a.xmu[d] - b.xmu[d])));
+            c.max_dsigma = std::max(c.max_dsigma,
+                                    double(std::abs(a.d3sigma_mu[d] - b.d3sigma_mu[d])));
+            c.max_du = std::max(c.max_du, double(std::abs(a.umu[d] - b.umu[d])));
+        }
+        for (int k = 0; k < 10; k++)
+            c.max_dpi = std::max(c.max_dpi,
+                                 double(std::abs(a.shear_pi[k] - b.shear_pi[k])));
+        c.max_dpi = std::max(c.max_dpi, double(std::abs(a.bulk_Pi - b.bulk_Pi)));
+    }
+}
+
+void Evolve::freezeout_gpu_check_report() {
+    const FreezeoutGPUCheck &c = fo_gpu_check_;
+    if (c.checks == 0) return;
+    music_message << "[freeze-out GPU check] " << c.checks << " checks ("
+                  << c.same_count << " with the same cell count): "
+                  << c.cells_gpu << " cells on the GPU, " << c.cells_cpu
+                  << " on the CPU (" << c.nonfinite_gpu << " and "
+                  << c.nonfinite_cpu << " with a non-finite value, left out"
+                  << "); sum of d^3sigma_mu, (GPU - CPU)/sum |d^3sigma_mu|:";
+    for (int d = 0; d < 4; d++)
+        music_message << " " << 2.*(c.sum_sigma_gpu[d] - c.sum_sigma_cpu[d])
+                                 /c.sum_abs_sigma[d];
+    music_message << "; sum of u.d^3sigma: "
+                  << (c.sum_udsigma_gpu/c.sum_udsigma_cpu - 1.)
+                  << "; energy through the surface " << c.energy_cpu
+                  << " GeV on the CPU, GPU/CPU - 1: "
+                  << (c.energy_gpu/c.energy_cpu - 1.)
+                  << "; checks the GPU left to the CPU: " << c.gpu_checks_failed
+                  << "; largest differences (same-count checks): x^mu "
+                  << c.max_dx << " fm, d^3sigma_mu " << c.max_dsigma
+                  << ", u^mu " << c.max_du << ", pi, Pi " << c.max_dpi
+                  << " GeV/fm^3";
+    music_message.flush("info");
+}
+#else
+bool Evolve::freezeout_check_gpu(FreezeoutSteps &, double, Fields &, int &) {
+    return false;
+}
+void Evolve::freezeout_gpu_compare(const std::vector<SurfaceCell> &,
+                                   const std::vector<SurfaceCell> &, double) {}
+void Evolve::freezeout_gpu_check_report() {}
+#endif
 
 //! The cubes FindFreezeOutSurface_Cornelius_XY looks at: those its test
 //! finds crossed by a surface of epsFO_list (2) and those with a non-finite
@@ -1788,6 +2095,7 @@ int Evolve::FindFreezeOutSurface_Cornelius_XY(double tau, int ieta,
     }
 
     double x_fraction[2][4];
+    Cell_small fluid_center_cpu;
     double eta = (DATA.delta_eta)*ieta - (DATA.eta_size)/2.0;
     for (int ix = 0; ix < nx - fac_x; ix += fac_x) {
         double x = ix*(DATA.delta_x) - (DATA.x_size/2.0);
@@ -1955,7 +2263,21 @@ int Evolve::FindFreezeOutSurface_Cornelius_XY(double tau, int ieta,
 
 
                 // perform 4-d linear interpolation for all fluid quantities
-                for (int ii = 0; ii < 2; ii++)
+                // (without the vorticity output: field by field from the
+                // arenas, the same values as with whole Cell_small corners)
+                if (DATA.output_vorticity == 0) {
+                    int corner_idx[8];
+                    for (int ii = 0; ii < 2; ii++)
+                    for (int jj = 0; jj < 2; jj++)
+                    for (int kk = 0; kk < 2; kk++) {
+                        corner_idx[(ii*2 + jj)*2 + kk] = arena_current.getFieldIdx(
+                            ix + ii*fac_x, iy + jj*fac_y, ieta + kk*fac_eta);
+                    }
+                    fluid_center_cpu = interpolate_freezeout_cube(
+                        lattice_spacing, x_fraction, arena_freezeout,
+                        arena_current, corner_idx);
+                }
+                for (int ii = 0; ii < 2 && DATA.output_vorticity == 1; ii++)
                 for (int jj = 0; jj < 2; jj++)
                 for (int kk = 0; kk < 2; kk++) {
                     int fieldIdx = arena_current.getFieldIdx(
@@ -1963,8 +2285,6 @@ int Evolve::FindFreezeOutSurface_Cornelius_XY(double tau, int ieta,
                     fluid_cube[0][ii][jj][kk] = (
                                         arena_freezeout.getCell(fieldIdx));
                     fluid_cube[1][ii][jj][kk] = arena_current.getCell(fieldIdx);
-
-                    if (DATA.output_vorticity == 0) continue;
 
                     // compute the vorticity tensors
                     Cell_aux aux_tmp;
@@ -1986,13 +2306,14 @@ int Evolve::FindFreezeOutSurface_Cornelius_XY(double tau, int ieta,
                         aux_tmp.sigma_th, aux_tmp.DbetaMu);
                     fluid_aux_cube[0][ii][jj][kk] = aux_tmp;
                 }
-                auto fluid_center = four_dimension_linear_interpolation(
-                        lattice_spacing, x_fraction, fluid_cube);
                 Cell_aux fluid_aux_center;
                 if (DATA.output_vorticity == 1) {
+                    fluid_center_cpu = four_dimension_linear_interpolation(
+                            lattice_spacing, x_fraction, fluid_cube);
                     fluid_aux_center = four_dimension_linear_interpolation(
                             lattice_spacing, x_fraction, fluid_aux_cube);
                 }
+                Cell_small &fluid_center = fluid_center_cpu;
 
                 // reconstruct q^\tau from the transverality criteria
                 FlowVec u_flow = fluid_center.u;
@@ -3008,6 +3329,75 @@ Cell_small Evolve::three_dimension_linear_interpolation(
     return(results);
 }
 
+
+//! four_dimension_linear_interpolation(lattice_spacing, fraction, cube) for
+//! the cube whose corners are the cells idx[(ii*2 + jj)*2 + kk] (x, y, eta)
+//! of `last` (tau index 0) and `now` (1), read field by field from the
+//! arenas.  Cell_small's operator* and operator+ make a temporary (and its
+//! u[0] = sqrt(1 + u.u)) for every product and sum; here each field gets the
+//! same products and sums in the same order, and u[0] is computed once from
+//! the result as the last operator* does, so the values are the same.
+//! epsilon is not interpolated (the freeze-out search does not read it).
+Cell_small Evolve::interpolate_freezeout_cube(double* lattice_spacing,
+                                              double fraction[2][4],
+                                              const Fields &last,
+                                              const Fields &now,
+                                              const int idx[8]) const {
+    double denorm = 1.0;
+    for (int i = 0; i < 4; i++) {
+        denorm *= lattice_spacing[i];
+    }
+    constexpr int NF = 3 + 3 + 14 + 1;   // rhob, rhoq, rhos, u^1..3, W[14], pi_b
+    const std::vector<double>* src[2][NF];
+    const Fields* arena[2] = {&last, &now};
+    for (int t = 0; t < 2; t++) {
+        const Fields &a = *arena[t];
+        int f = 0;
+        src[t][f++] = &a.rhob_;
+        src[t][f++] = &a.rhoq_;
+        src[t][f++] = &a.rhos_;
+        for (int m = 1; m < 4; m++) src[t][f++] = &a.u_[m];
+        for (int m = 0; m < 14; m++) src[t][f++] = &a.Wmunu_[m];
+        src[t][f++] = &a.piBulk_;
+    }
+    double acc[NF];
+    for (int f = 0; f < NF; f++) acc[f] = 0.;
+    for (int i = 0; i < 2; i++) {
+        for (int j = 0; j < 2; j++) {
+            for (int k = 0; k < 2; k++) {
+                for (int l = 0; l < 2; l++) {
+                    const int c = idx[(j*2 + k)*2 + l];
+                    for (int f = 0; f < NF; f++) {
+                        // (((cube*fraction[i][0])*fraction[j][1])*fraction[k][2])
+                        //  *fraction[l][3], one product per statement as in
+                        // the operators, then the sum
+                        double v = (*src[i][f])[c];
+                        v = v*fraction[i][0];
+                        v = v*fraction[j][1];
+                        v = v*fraction[k][2];
+                        v = v*fraction[l][3];
+                        acc[f] = acc[f] + v;
+                    }
+                }
+            }
+        }
+    }
+    const double inv = 1./denorm;
+    Cell_small res;
+    res.epsilon = 0.;
+    int f = 0;
+    res.rhob = acc[f++]*inv;
+    res.rhoq = acc[f++]*inv;
+    res.rhos = acc[f++]*inv;
+    res.u[1] = acc[f++]*inv;
+    res.u[2] = acc[f++]*inv;
+    res.u[3] = acc[f++]*inv;
+    res.u[0] = sqrt(1. + res.u[1]*res.u[1]
+                    + res.u[2]*res.u[2] + res.u[3]*res.u[3]);
+    for (int m = 0; m < 14; m++) res.Wmunu[m] = acc[f++]*inv;
+    res.pi_b = acc[f++]*inv;
+    return res;
+}
 
 Cell_small Evolve::four_dimension_linear_interpolation(
         double* lattice_spacing, double fraction[2][4], Cell_small**** cube) {

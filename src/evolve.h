@@ -28,6 +28,9 @@ struct FreezeoutSteps {
     int k = 0;
     //! the previous checked step's fields other than e are only in gpu_state
     bool kept_on_gpu = false;
+    //! e of the previously checked step (the slot the next check reads as
+    //! `last`) is on the host; not after a check on the GPU (FreezeoutGPU)
+    bool last_e_on_host = true;
     void* gpu_state = nullptr;  //!< a GPU copy of the previous checked step
     std::vector<unsigned char> visit;   //!< cubes to visit, by their first cell
     std::vector<int> cells;             //!< cells to gather
@@ -102,6 +105,29 @@ class Evolve {
     void freezeout_store_step(FreezeoutSteps &fo, Fields &prev, Fields &curr);
     int freezeout_check(FreezeoutSteps &fo, double tau, Fields &prev,
                         Fields &curr);
+    //! freeze_out_surface_gpu: the check on the GPU; false if it was not
+    //! done there (then the CPU does it, the kept step unchanged)
+    bool freezeout_surface_on_gpu();
+    bool freezeout_check_gpu(FreezeoutSteps &fo, double tau, Fields &curr,
+                             int &frozen);
+    //! MUSIC_FREEZEOUT_GPU_CHECK=1: every GPU check compared with the CPU's
+    //! search on the same steps; the run's totals are printed at its end
+    struct FreezeoutGPUCheck {
+        long checks = 0, same_count = 0;
+        long cells_gpu = 0, cells_cpu = 0;
+        double max_dx = 0., max_dsigma = 0., max_du = 0., max_dpi = 0.;
+        double sum_sigma_cpu[4] = {0., 0., 0., 0.};
+        double sum_sigma_gpu[4] = {0., 0., 0., 0.};
+        double sum_udsigma_cpu = 0., sum_udsigma_gpu = 0.;
+        long nonfinite_cpu = 0, nonfinite_gpu = 0;   // cells, left out of the sums
+        double sum_abs_sigma[4] = {0., 0., 0., 0.};  // both sides
+        double energy_cpu = 0., energy_gpu = 0.;     // T^{tau mu} d^3sigma_mu [GeV]
+        long gpu_checks_failed = 0;                  // done on the CPU instead
+    };
+    FreezeoutGPUCheck fo_gpu_check_;
+    void freezeout_gpu_compare(const std::vector<SurfaceCell> &gpu,
+                               const std::vector<SurfaceCell> &cpu, double tau);
+    void freezeout_gpu_check_report();
     void freezeout_cubes_to_visit(FreezeoutSteps &fo, Fields &now,
                                   Fields &last);
     void verify_checkpoint(const MusicCheckpoint &c, int it, double tau,
@@ -188,6 +214,11 @@ class Evolve {
 
     void initialize_freezeout_surface_info();
 
+    Cell_small interpolate_freezeout_cube(double* lattice_spacing,
+                                          double fraction[2][4],
+                                          const Fields &last,
+                                          const Fields &now,
+                                          const int idx[8]) const;
     Cell_small four_dimension_linear_interpolation(
         double* lattice_spacing, double fraction[2][4], Cell_small**** cube);
     Cell_small three_dimension_linear_interpolation(

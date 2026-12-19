@@ -29,6 +29,9 @@ public:
     bool initialize(const char* unused = nullptr);
 
     bool ready() const { return ready_; }
+    // The compute stream (cudaStream_t) the step kernels run on, for other
+    // GPU work that must be ordered with them (FreezeoutGPU).
+    void* compute_stream() const { return compute_stream_; }
 
     // All seven dispatches mirror MetalPipelines::dispatch_*.  Each computes a
     // dim3 launch grid and enqueues its kernel on the compute stream.  They are

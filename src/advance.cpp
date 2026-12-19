@@ -506,6 +506,31 @@ bool Advance::copy_state_to(Fields *prev, Fields &curr) {
     return true;
 }
 
+bool Advance::freezeout_surface_gpu(const void* kept,
+                                    const GPUFreezeoutParams &p,
+                                    std::vector<SurfaceCell> &out,
+                                    FreezeoutGPUResult &r) {
+    r = FreezeoutGPUResult();
+    if (!gpu_owns_state_ || !gpu_ready_ || !kept) return false;
+    if (!freezeout_gpu_) {
+        if (freezeout_gpu_tried_) return false;
+        freezeout_gpu_tried_ = true;
+        if (!FreezeoutGPU::available()) {
+            music_message << "freeze_out_surface_gpu 1, but no GPU or no "
+                          << "freeze-out kernels: the surface is found on "
+                          << "the CPU";
+            music_message.flush("warning");
+            return false;
+        }
+        freezeout_gpu_.reset(new FreezeoutGPU());
+        music_message << "freeze_out_surface_gpu 1: the freeze-out surface "
+                      << "is found on the GPU (Cornelius in float)";
+        music_message.flush("info");
+    }
+    bench::Timer _bt("advance.freezeout_surface_gpu");
+    return freezeout_gpu_->find(gpu_grid_, kept, p, out, r);
+}
+
 bool Advance::copy_epsilon_to(Fields &curr) {
     if (!gpu_owns_state_ || !gpu_ready_) return false;
     bench::Timer _bt("advance.freezeout_copy_e");

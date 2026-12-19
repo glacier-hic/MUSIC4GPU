@@ -3,6 +3,7 @@
 // dispatches the gpu_make_w_source kernel.
 
 #import <Metal/Metal.h>
+#include <map>
 #import <Foundation/Foundation.h>
 #include <algorithm>
 #include <cstdint>
@@ -363,11 +364,49 @@ size_t MetalPipelines::state_floats(const GPUGrid& gpu) {
              * (3 + GPU_U_COMPS + GPU_WMUNU_COMPS);
 }
 
+// A state is the contents of a shared MTLBuffer, so that kernels can read it
+// (the freeze-out search's kept step, FreezeoutGPU); the host reads and
+// writes it in place as before.  Before the device is set up: plain memory.
+namespace {
+std::map<const void*, void*>& state_buffers() {
+    static std::map<const void*, void*> m;   // contents -> retained MTLBuffer
+    return m;
+}
+}
+
 void* MetalPipelines::alloc_state(size_t floats) {
+    if (ready_ && device_) {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)device_;
+        id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(floats * sizeof(float), 4)
+                                           options:MTLResourceStorageModeShared];
+        if (b) {
+            void* contents = [b contents];
+#if __has_feature(objc_arc)
+            state_buffers()[contents] = (__bridge_retained void*)b;
+#else
+            state_buffers()[contents] = (__bridge void*)b;   // new... gave us +1
+#endif
+            return contents;
+        }
+    }
     return std::malloc(floats * sizeof(float));
 }
 
+void* MetalPipelines::state_buffer(const void* state) const {
+    auto& m = state_buffers();
+    auto it = m.find(state);
+    return it == m.end() ? nullptr : it->second;
+}
+
 void MetalPipelines::free_state(void* state) {
+    if (!state) return;
+    auto& m = state_buffers();
+    auto it = m.find(state);
+    if (it != m.end()) {
+        CFRelease(it->second);
+        m.erase(it);
+        return;
+    }
     std::free(state);
 }
 
