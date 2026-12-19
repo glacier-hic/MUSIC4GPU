@@ -101,7 +101,15 @@ X-SCAPE `run_prod_jet_single.py`, per event:
 | 5 threads | 1.05 s | 0.24 s | 4.5 s | 3.4 s |
 | 12 threads | 0.74 s | 0.24 s | 3.9 s | 3.2 s |
 
-The GPU search is ~1.8 ms per check (three kernels and two round trips), ~100
+**GB10 (CUDA, nvcc 13.0, GCC 14.3)**, the same runs, 3 events: the surface
+0.20 s per event (1.9 ms per check, at 1 and 5 threads) instead of 1.16 s
+with the CPU search at 5 threads; the event 5.2 -> 4.3 s at 5 threads. Every
+check with the CPU's cell count, the energy through the surface within 1.9e-7;
+the GPU's hadron files identical at 1 and 5 threads (deterministic);
+`freeze_out_surface_gpu 0` identical to the code before. The unit test passes
+with GCC (the double version bit for bit).
+
+The GPU search on the M3 Max is ~1.8 ms per check (three kernels and two round trips), ~100
 checks per event; the surface leaves the CPU cores free.
 
 **Validation, 100 events** (`--bulk-only`, seed 7, 10 iSS samples per event;

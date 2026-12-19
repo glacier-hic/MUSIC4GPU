@@ -6,6 +6,9 @@
 #include <cstring>
 #include <random>
 #include <vector>
+// this doctest (1.2.7) sizes its signal stack with SIGSTKSZ, not a constant
+// since glibc 2.34
+#define DOCTEST_CONFIG_NO_POSIX_SIGNALS
 #include "doctest.h"
 // this doctest breaks into the debugger with x86's int $3 on every Mac
 #undef DOCTEST_BREAK_INTO_DEBUGGER
