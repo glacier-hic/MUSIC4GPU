@@ -1,7 +1,10 @@
 # The freeze-out surface on the GPU (`freeze_out_surface_gpu`)
 
-> **Status:** built (Metal and CUDA), the default since 2026-12.
-> `freeze_out_surface_gpu 0` keeps the CPU search, bit for bit as before.
+> **Status:** built (Metal and CUDA), opt-in: `freeze_out_surface_gpu 1`
+> (like `string_source_gpu`). The default, `freeze_out_surface_gpu 0`, keeps
+> the CPU search, bit for bit as before. It shortens a job's events; it does
+> not raise the throughput of several jobs sharing one GPU
+> ([when to turn it on](#when-to-turn-it-on)).
 
 ## Why
 
@@ -108,6 +111,26 @@ check with the CPU's cell count, the energy through the surface within 1.9e-7;
 the GPU's hadron files identical at 1 and 5 threads (deterministic);
 `freeze_out_surface_gpu 0` identical to the code before. The unit test passes
 with GCC (the double version bit for bit).
+
+### When to turn it on
+
+**GB10, one job alone** (pTHat 30-40, MATTER + LBT, 10 iSS samples, 5
+threads, `string_source_gpu 1`, events 2-8 of 8): 4.88 s per event with the
+CPU surface, 4.00 s with the GPU surface (the surface 1.06 -> 0.20 s).
+
+**GB10, 4 jobs side by side** (5 threads each, 8 events per job, two sets
+each, in alternating order): 1,323 and 1,290 events/h with the CPU surface,
+1,206 and 1,337 with the GPU surface, the GPU 84-92 % busy in steady state.
+The difference is within the run-to-run drift: with several jobs per GPU the
+GPU is the shared resource, and a job's CPU surface overlaps with the other
+jobs' GPU work.
+
+So, like the strings' source:
+
+- **Several jobs sharing one GPU, CPU cores to spare:** keep the CPU (the
+  default), or measure.
+- **One job per GPU, few or slow CPU cores, a Mac, single-event tests:** turn
+  it on (`freeze_out_surface_gpu 1`).
 
 The GPU search on the M3 Max is ~1.8 ms per check (three kernels and two round trips), ~100
 checks per event; the surface leaves the CPU cores free.
