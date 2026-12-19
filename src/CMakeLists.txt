@@ -48,6 +48,7 @@ if (USE_METAL)
         gpu/MetalPipelines.mm
         gpu/FreeStreamGPU.mm
         gpu/StringSourceGPU.mm
+        gpu/FreezeoutGPU.mm
         )
 
     # Compile the Metal shader to a .metallib at build time.
@@ -73,6 +74,8 @@ if (USE_METAL)
                     -o ${METAL_AIR}
         DEPENDS ${METAL_SRC}
                 ${CMAKE_CURRENT_SOURCE_DIR}/gpu/gpu_types.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/gpu/freezeout_kernels.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/gpu/cornelius_flat.h
         COMMENT "Compiling Metal shader music_kernels.metal -> .air"
     )
     add_custom_command(
@@ -98,6 +101,7 @@ if (USE_CUDA)
         gpu/music_kernels.cu
         gpu/FreeStreamGPU_cuda.cu
         gpu/StringSourceGPU_cuda.cu
+        gpu/FreezeoutGPU_cuda.cu
         )
 endif()
 
@@ -130,6 +134,7 @@ if (USE_METAL)
         gpu/MetalPipelines.mm
         gpu/FreeStreamGPU.mm
         gpu/StringSourceGPU.mm
+        gpu/FreezeoutGPU.mm
         PROPERTIES COMPILE_FLAGS "-x objective-c++"
     )
     # Include gpu/ subdirectory for header search
@@ -147,6 +152,7 @@ if (USE_CUDA)
         gpu/music_kernels.cu
         gpu/FreeStreamGPU_cuda.cu
         gpu/StringSourceGPU_cuda.cu
+        gpu/FreezeoutGPU_cuda.cu
         PROPERTIES LANGUAGE CUDA
     )
     # USE_CUDA / NDEBUG must reach the nvcc compilation too (COMPILE_FLAGS is
@@ -196,6 +202,10 @@ if (unittest)
     add_executable (unittest_minmod.e minmod_unittest.cpp)
     target_link_libraries (unittest_minmod.e ${libname})
     install(TARGETS unittest_minmod.e DESTINATION ${CMAKE_HOME_DIRECTORY})
+
+    add_executable (unittest_cornelius_flat.e cornelius_flat_unittest.cpp)
+    target_link_libraries (unittest_cornelius_flat.e ${libname})
+    install(TARGETS unittest_cornelius_flat.e DESTINATION ${CMAKE_HOME_DIRECTORY})
 else (unittest)
     if (link_with_lib)
         add_executable (${exename} main.cpp)

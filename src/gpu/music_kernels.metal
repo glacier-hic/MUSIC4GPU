@@ -2762,3 +2762,55 @@ kernel void string_source_fill(
     out[2 * N + c] = 0.f;
     out[3 * N + c] = j3 * p.scale;
 }
+
+// ── The freeze-out surface (FreezeoutGPU.mm) ─────────────────────────────────
+// Bodies in freezeout_kernels.h, shared with FreezeoutGPU_cuda.cu.  `kept` is
+// the previously checked step (alloc_state's MTLBuffer, keep_curr's layout:
+// epsilon first), the cur_* buffers snap_curr's arrays.
+#include "freezeout_kernels.h"
+
+kernel void fo_classify(
+    device const float*               kept   [[buffer(0)]],
+    device const float*               cur_e  [[buffer(1)]],
+    device uchar*                     flags  [[buffer(2)]],
+    constant GPUFreezeoutParams&      p      [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    const int q = (int)gid;
+    if (q >= p.nslices * p.ncx * p.ncy) return;
+    flags[q] = (uchar)fo_classify_cube(q, kept, cur_e, p);
+}
+
+kernel void fo_cornelius(
+    device const float*               kept   [[buffer(0)]],
+    device const float*               cur_e  [[buffer(1)]],
+    device const int*                 list   [[buffer(2)]],
+    device int*                       counts [[buffer(3)]],
+    device float*                     elems  [[buffer(4)]],
+    constant GPUFreezeoutParams&      p      [[buffer(5)]],
+    uint gid [[thread_position_in_grid]])
+{
+    const int i = (int)gid;
+    if (i >= p.n_cubes) return;
+    fo_cornelius_cube(i, list, kept, cur_e, p, counts, elems);
+}
+
+kernel void fo_write(
+    device const float*               kept    [[buffer(0)]],
+    device const float*               cur_rhob [[buffer(1)]],
+    device const float*               cur_u   [[buffer(2)]],
+    device const float*               cur_W   [[buffer(3)]],
+    device const float*               cur_pib [[buffer(4)]],
+    device const int*                 list    [[buffer(5)]],
+    device const int*                 counts  [[buffer(6)]],
+    device const int*                 offsets [[buffer(7)]],
+    device const float*               elems   [[buffer(8)]],
+    device float*                     out     [[buffer(9)]],
+    constant GPUFreezeoutParams&      p       [[buffer(10)]],
+    uint gid [[thread_position_in_grid]])
+{
+    const int i = (int)gid;
+    if (i >= p.n_cubes) return;
+    fo_write_cube(i, list, counts, offsets, elems, kept, cur_rhob, cur_u, cur_W,
+                  cur_pib, p, out);
+}

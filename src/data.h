@@ -284,6 +284,13 @@ typedef struct init_data {
     //! step (same stop step), for runs that need only the evolution.
     int freeze_out_surface;
 
+    //! 1 (default): with a GPU build, the freeze-out surface is found on the
+    //! GPU (FreezeoutGPU: Cornelius in float, the same cubes as the CPU) when
+    //! the run allows it: one e_fo, no charges (Include_Rhob 0, Include_QS 0),
+    //! no vorticity output, the surface in memory, 3+1D.  0: on the CPU, as
+    //! before (bit for bit).  Other runs use the CPU either way.
+    int freeze_out_surface_gpu = 1;
+
     //! Maximum starting time for freeze-out surface
     double freezeOutTauStartMax;
 

@@ -377,6 +377,10 @@ InitData read_in_parameters(std::string input_file) {
     // none and stops the evolution on max(e) < e_fo instead (see data.h)
     parameter_list.freeze_out_surface =
         (getParameter(input_file, "freeze_out_surface", 1));
+    // freeze_out_surface_gpu: 1 finds the surface on the GPU where the run
+    // allows it (default, GPU builds); 0 on the CPU (see data.h)
+    parameter_list.freeze_out_surface_gpu =
+        (getParameter(input_file, "freeze_out_surface_gpu", 1));
     // freeze_out_method:
     // 2: Schenke's more complex method
     // 4: Cornelius
@@ -1159,6 +1163,9 @@ void set_parameter(InitData &parameter_list, std::string parameter_name,
         parameter_list.doFreezeOut_lowtemp = static_cast<int>(value);
     }
 
+    if (parameter_name == "freeze_out_surface_gpu") {
+        parameter_list.freeze_out_surface_gpu = static_cast<int>(value);
+    }
     if (parameter_name == "freeze_out_surface") {
         parameter_list.freeze_out_surface = static_cast<int>(value);
     }
