@@ -2842,3 +2842,48 @@ kernel void iso_cornelius(
     if (gid >= p.n_list) return;
     iso_cornelius_cube(gid, list, T, p, counts, elems);
 }
+
+// ============================================================================
+// HistoryViscousGPU: X-SCAPE's HistoryViscous (pi^{mu nu} and Pi rebuilt from a
+// stored history). Bodies in viscous_kernels.h, shared with
+// HistoryViscousGPU_cuda.cu.
+// ============================================================================
+#include "viscous_kernels.h"
+
+kernel void vh_velocity(
+    device const float*               rec    [[buffer(0)]],
+    device float*                     u      [[buffer(1)]],
+    constant GPUViscParams&           p      [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.n) return;
+    vh_velocity_node(gid, rec, u, p);
+}
+
+kernel void vh_step(
+    device const float*               rec    [[buffer(0)]],
+    device const float*               eos    [[buffer(1)]],
+    device const float*               u_prev [[buffer(2)]],
+    device const float*               u_cur  [[buffer(3)]],
+    device const float*               u_next [[buffer(4)]],
+    device const float*               s_old  [[buffer(5)]],
+    device float*                     s_new  [[buffer(6)]],
+    constant GPUViscParams&           p      [[buffer(7)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.n) return;
+    vh_step_node(gid, rec, eos, u_prev, u_cur, u_next, s_old, s_new, p);
+}
+
+kernel void vh_fill(
+    device const float*               cells  [[buffer(0)]],
+    device const float*               s_a    [[buffer(1)]],
+    device const float*               s_b    [[buffer(2)]],
+    device float*                     out    [[buffer(3)]],
+    constant GPUViscParams&           p      [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    const uint c = p.c0 + gid;
+    if (c >= p.c1) return;
+    vh_fill_cell(c, cells, s_a, s_b, out, p);
+}
