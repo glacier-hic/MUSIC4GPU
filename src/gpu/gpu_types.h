@@ -241,6 +241,32 @@ struct StringSourceParams {
     float pad2;
 };
 
+// IsosurfaceGPU (isosurface_kernels.h): Cornelius on a scalar given at the nodes of a
+// regular 4D lattice (X-SCAPE's SurfaceFinder: the temperature, a float per node).  Node
+// (it, l, i, j) -- tau, eta, x, y -- is at ((it*(ne+1) + l)*(nx+1) + i)*(ny+1) + j; cube
+// (it, l, i, j), its lower corner there, is q = ((it*ne + l)*nx + i)*ny + j.  `below` and
+// `above` are the floats next to the (double) isovalue: v <= below lies below it,
+// v >= above above it (as v - value in double says); a node equal to `value` (the float
+// isovalue) goes into Cornelius as `eq_replace`, one float to the side it is on in double.
+struct GPUIsoParams {
+    unsigned int nt;             // cubes along tau, eta, x, y (nodes: one more)
+    unsigned int ne;
+    unsigned int nx;
+    unsigned int ny;
+    unsigned int n_cubes;        // nt*ne*nx*ny
+    unsigned int n_list;         // the listed (crossed) cubes
+    float value;
+    float below;
+    float above;
+    float eq_replace;
+    float dt;             // the lattice spacing: Cornelius' dx[4]
+    float dx;
+    float dy;
+    float deta;
+    unsigned int pad0;
+    unsigned int pad1;
+};
+
 // The freeze-out surface on the GPU (FreezeoutGPU, kernels fo_classify,
 // fo_cornelius, fo_write in freezeout_kernels.h): Evolve's
 // FindFreezeOutSurface_Cornelius_XY between the previously checked step
