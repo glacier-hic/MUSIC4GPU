@@ -49,6 +49,7 @@ if (USE_METAL)
         gpu/FreeStreamGPU.mm
         gpu/StringSourceGPU.mm
         gpu/FreezeoutGPU.mm
+        gpu/IsosurfaceGPU.mm
         )
 
     # Compile the Metal shader to a .metallib at build time.
@@ -75,6 +76,7 @@ if (USE_METAL)
         DEPENDS ${METAL_SRC}
                 ${CMAKE_CURRENT_SOURCE_DIR}/gpu/gpu_types.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/gpu/freezeout_kernels.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/gpu/isosurface_kernels.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/gpu/cornelius_flat.h
         COMMENT "Compiling Metal shader music_kernels.metal -> .air"
     )
@@ -102,6 +104,7 @@ if (USE_CUDA)
         gpu/FreeStreamGPU_cuda.cu
         gpu/StringSourceGPU_cuda.cu
         gpu/FreezeoutGPU_cuda.cu
+        gpu/IsosurfaceGPU_cuda.cu
         )
 endif()
 
@@ -135,6 +138,7 @@ if (USE_METAL)
         gpu/FreeStreamGPU.mm
         gpu/StringSourceGPU.mm
         gpu/FreezeoutGPU.mm
+        gpu/IsosurfaceGPU.mm
         PROPERTIES COMPILE_FLAGS "-x objective-c++"
     )
     # Include gpu/ subdirectory for header search
@@ -153,6 +157,7 @@ if (USE_CUDA)
         gpu/FreeStreamGPU_cuda.cu
         gpu/StringSourceGPU_cuda.cu
         gpu/FreezeoutGPU_cuda.cu
+        gpu/IsosurfaceGPU_cuda.cu
         PROPERTIES LANGUAGE CUDA
     )
     # USE_CUDA / NDEBUG must reach the nvcc compilation too (COMPILE_FLAGS is

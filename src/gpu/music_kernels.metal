@@ -2814,3 +2814,31 @@ kernel void fo_write(
     fo_write_cube(i, list, counts, offsets, elems, kept, cur_rhob, cur_u, cur_W,
                   cur_pib, p, out);
 }
+
+// ════════════════════════════════════════════════════════════════════════════
+// IsosurfaceGPU: X-SCAPE's SurfaceFinder (Cornelius on the nodes of a 4D lattice)
+// Bodies in isosurface_kernels.h, shared with IsosurfaceGPU_cuda.cu.
+// ════════════════════════════════════════════════════════════════════════════
+#include "isosurface_kernels.h"
+
+kernel void iso_classify(
+    device const float*               T      [[buffer(0)]],
+    device uchar*                     flags  [[buffer(1)]],
+    constant GPUIsoParams&            p      [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.n_cubes) return;
+    flags[gid] = (uchar)iso_classify_cube(gid, T, p);
+}
+
+kernel void iso_cornelius(
+    device const float*               T      [[buffer(0)]],
+    device const uint*                list   [[buffer(1)]],
+    device int*                       counts [[buffer(2)]],
+    device float*                     elems  [[buffer(3)]],
+    constant GPUIsoParams&            p      [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.n_list) return;
+    iso_cornelius_cube(gid, list, T, p, counts, elems);
+}
