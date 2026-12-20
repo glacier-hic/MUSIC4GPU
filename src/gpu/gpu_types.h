@@ -315,4 +315,54 @@ struct GPUFreezeoutParams {
     float muS_out;
 };
 
+// The viscous terms rebuilt from a stored hydro history (HistoryViscousGPU,
+// kernels vh_velocity, vh_step, vh_fill in viscous_kernels.h): X-SCAPE's
+// HistoryViscous on the GPU, in float.  The history is a block of records,
+// frame k's grid point q (x-major, then y, then eta) at (k * n + q) * nrec;
+// the record holds e at ie and the lab velocities at ivx, ivy, ivz.  The state
+// is 11 floats per grid point (pi^{mu nu}: 00 01 02 03 11 12 13 22 23 33, Pi),
+// component-major (c * n + q).  The EoS table is m rows of (e, P, T, c_s^2).
+struct GPUViscParams {
+    unsigned int nx;
+    unsigned int ny;
+    unsigned int neta;
+    unsigned int n;              // nx * ny * neta
+    unsigned int nrec;           // floats per record
+    unsigned int ie;
+    unsigned int ivx;
+    unsigned int ivy;
+    unsigned int ivz;
+    unsigned int m;              // EoS rows
+    unsigned int k;              // frame (vh_velocity: the frame read; vh_step: the new frame)
+    unsigned int has_next;       // vh_step: frame k + 1 exists
+    unsigned int c0;             // vh_fill: cells c0 .. c1 - 1
+    unsigned int c1;
+    unsigned int shear;          // 0: pi = 0 on the cells
+    unsigned int bulk;           // 0: Pi = 0 on the cells
+    float tau_min;
+    float dtau;
+    float x_min;
+    float dx;
+    float y_min;
+    float dy;
+    float eta_min;
+    float deta;
+    float sh_T_kink;             // eta/s(T), MUSIC's parametrization 3
+    float sh_at_kink;
+    float sh_low;
+    float sh_high;
+    float bk_max;                // zeta/s(T)
+    float bk_T_peak;
+    float bk_width;
+    float bk_lambda;
+    float relax_shear;           // tau_pi = relax_shear eta / (e + P)
+    float relax_bulk;            // tau_Pi = relax_bulk zeta / ((1/3 - c_s^2)^2 (e + P))
+    float delta_pipi;
+    float delta_PiPi;
+    float lambda_piPi;
+    float relax_min;
+    float relax_max;
+    float T_cut;
+};
+
 #endif // MUSIC_GPU_TYPES_H
