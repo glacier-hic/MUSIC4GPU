@@ -1032,6 +1032,12 @@ freeze-out surfaces, smooth Cooper–Frye pions):
 background with 10 jet events: yields within 1e-7, the wake within 0.002 %.) That is the level
 of the solver stall break (Phase 7). Use one setting for all jobs of a campaign.
 
+**On a discrete GPU** (RTX 3090, nvcc 12.9, the same job with the jet legs in an active
+region, 2026-12-22): `gpu_ideal_faces` takes 405 µs per substep against 522 µs for
+`gpu_make_delta_qi_sym` + `gpu_finalize_ideal` (−22 %), and the GPU kernel time per jet event
+falls from 0.64 to 0.56 s. The gain carries over from the GB10, as expected of a kernel that
+saves arithmetic and not memory traffic. On the whole grid it was not run there.
+
 **3+1D only.** On a 2+1D grid (one cell in η) a cell's two η faces lie on its block's edge and
 the q tile has five layers for one, so the face kernel has nothing to share: it gives the
 per-cell kernels' result at rounding level there (the same surface cells, hadron counts
