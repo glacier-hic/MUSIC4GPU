@@ -91,6 +91,7 @@ __global__ void string_source_fill(const float* __restrict__ st,
 bool ss_check(cudaError_t err, const char* what) {
     if (err == cudaSuccess) return true;
     fprintf(stderr, "[MUSIC-GPU] StringSourceGPU %s: %s\n", what, cudaGetErrorString(err));
+    (void)cudaGetLastError();   // reported here: not the next launch's error
     return false;
 }
 

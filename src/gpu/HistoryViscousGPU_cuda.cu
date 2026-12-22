@@ -40,6 +40,7 @@ __global__ void vh_fill(const float* __restrict__ cells, const float* __restrict
 bool vh_check(cudaError_t err, const char* what) {
     if (err == cudaSuccess) return true;
     fprintf(stderr, "[MUSIC-GPU] HistoryViscousGPU %s: %s\n", what, cudaGetErrorString(err));
+    (void)cudaGetLastError();   // reported here: not the next launch's error
     return false;
 }
 

@@ -56,6 +56,7 @@ __global__ void fo_write(const float* __restrict__ kept,
 bool fo_check(cudaError_t err, const char* what) {
     if (err == cudaSuccess) return true;
     fprintf(stderr, "[MUSIC-GPU] FreezeoutGPU %s: %s\n", what, cudaGetErrorString(err));
+    (void)cudaGetLastError();   // reported here: not the next launch's error
     return false;
 }
 

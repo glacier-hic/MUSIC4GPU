@@ -55,6 +55,7 @@ static float* alloc_managed_buf(size_t bytes, void** handles, int& n_handles) {
     if (err != cudaSuccess || !ptr) {
         fprintf(stderr, "[MUSIC-GPU] cudaMallocManaged(%zu) failed: %s\n",
                 bytes, cudaGetErrorString(err));
+        (void)cudaGetLastError();   // reported here: not the next launch's error
         return nullptr;
     }
     handles[n_handles++] = ptr;
@@ -69,6 +70,7 @@ static float* alloc_device_buf(size_t bytes, void** handles, int& n_handles) {
     if (err != cudaSuccess || !ptr) {
         fprintf(stderr, "[MUSIC-GPU] cudaMalloc(%zu) failed: %s\n",
                 bytes, cudaGetErrorString(err));
+        (void)cudaGetLastError();   // reported here: not the next launch's error
         return nullptr;
     }
     handles[n_handles++] = ptr;
@@ -83,6 +85,7 @@ static float* alloc_pinned_buf(size_t bytes) {
     if (err != cudaSuccess || !ptr) {
         fprintf(stderr, "[MUSIC-GPU] cudaHostAlloc(%zu) failed: %s\n",
                 bytes, cudaGetErrorString(err));
+        (void)cudaGetLastError();   // reported here: not the next launch's error
         return nullptr;
     }
     return static_cast<float*>(ptr);
