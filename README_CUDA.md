@@ -823,6 +823,111 @@ Au+Au job (`nsys`, GB10):
   the stored frames: halo 1 gives 46 %, 4 × 4 × 2 blocks 2–3 points less).
   A threshold of 1e-3 instead of 1e-5 changes it by only ~5 points.
 
+### A tighter region for the jet leg of a two-stage job (2026-12-22)
+
+The two legs of a two-stage job need different things from MUSIC. The background's evolution
+is the medium of the jet: the showers and the liquefier read its temperature and flow velocity
+wherever a parton is, also outside the freeze-out surface (X-SCAPE's
+`LiquefierBase::filter_partons` boosts every soft parton with the local flow velocity). Of the
+jet leg's evolution only the freeze-out surface is used, when the job does not store the
+evolution itself. So the jet leg can evolve far fewer cells than the background: those that
+can still reach its surface. Two changes make that possible.
+
+- **A run may start from the checkpoint of a run that evolved more.** The `active_region_*`
+  values are in the checkpoint key, so a jet leg with a region of its own was not started from
+  the background's checkpoint but from τ₀. Now a key that differs only in these values is
+  accepted if the checkpoint's run evolved every cell this run evolves: the whole grid
+  (`active_region_eps` 0), or a threshold not above and a halo not below this run's. The
+  restart line then ends "… of a run with another active region (…): its steps up to there";
+  after the restore every block is active until the first rebuild, which freezes the cells
+  outside this run's region. A checkpoint of a run that evolved less is refused as before
+  ("the checkpoint's run evolved a smaller region (…) than this run"), and the run starts from
+  τ₀.
+- **A guard.** A cell above the freeze-out energy density that is not evolved would never
+  freeze out. `active_region_eps` at or above e<sub>fo</sub> now gives a warning and the whole
+  grid.
+
+X-SCAPE reads the three tags per MUSIC instance for this (an instance's own block overrides the
+first; glacier-hic/X-SCAPE `active-region-per-leg`), so the job XML gives MUSIC_2 its region
+and leaves the background's alone.
+
+**Scan** (GB10, 0–10 % Au+Au, e<sub>fo</sub> = 0.243 GeV/fm³, one background with 10 jet
+events, p̂<sub>T</sub> 30–40 GeV; the background on the whole grid in every run, so the showers
+are the same; against the jet legs on the whole grid). The surfaces go through a smooth
+Cooper–Frye integral (pions, |y| < 0.5), so there is no sampling noise; the wake is the jet
+leg's yield minus its background's.
+
+| `active_region_eps` [GeV/fm³] | halo | blocks evolved | wake, pion dN/dy: mean change (rms per event) |
+|---:|---:|---:|---|
+| 1e-5 | 3 | 79.5 % | 0.00 % (0.00 %) |
+| 0.05 | 3 | 50.8 % | 0.00 % (0.00 %) |
+| 0.1 | 3 | 41.5 % | +0.01 % (0.05 %) |
+| **0.1** | **4** | **46.2 %** | **0.00 % (0.00 %)** |
+| 0.1 | 6 | 55.6 % | 0.00 % (0.00 %) |
+| 0.15 | 3 | 34.5 % | −0.02 % (0.05 %) |
+| 0.15 | 4 | 39.1 % | +0.01 % (0.06 %) |
+| 0.15 | 6 | 48.3 % | 0.00 % (0.00 %) |
+| 0.2 | 3 | 29.0 % | −0.09 % (0.11 %) |
+| 0.2 | 4 | 33.0 % | +0.04 % (0.07 %) |
+| 0.2 | 6 | 41.7 % | 0.00 % (0.01 %) |
+| 0.24 | 3 | 25.7 % | −0.32 % (0.38 %) |
+| 0.24 | 4 | 29.4 % | +0.09 % (0.22 %) |
+| 0.24 | 6 | 37.4 % | +0.07 % (0.21 %) |
+| 0.24 | 8 | 45.1 % | 0.00 % (0.01 %) |
+
+(1e-5 evolves 79.5 % of the jet leg's blocks, more than the ~60 % of Phase 8's backgrounds: a
+jet leg starts at the checkpoint, so its steps are the later, fuller ones.)
+
+**What limits it is the shell of stale cells, not the threshold itself.** A second background
+at 0.2 with halo 6: nine of ten events agree with the whole grid to 1e-7, and one has 132 more
+surface cells and a wake 1.3 % larger. A frozen cell keeps its energy density, while an
+evolved one dilutes with the expansion. So the region is surrounded by cells that were frozen
+just below the threshold and stay there, and a droplet deposited late in such cells lifts them
+above e<sub>fo</sub>. The further the threshold lies below e<sub>fo</sub>, the less a deposit
+can do: on that background 0.1 with halo 4 changes no event by more than 0.02 %.
+
+**Recommended for the jet leg: `active_region_eps` 0.1 (0.41 e<sub>fo</sub>),
+`active_region_halo` 4.** Six backgrounds with 10 jet events each, against the whole grid:
+
+| 6 backgrounds, 60 jet events | 0.1, halo 4 against the whole grid |
+|---|---|
+| blocks evolved by the jet legs | 46 % (42–50 % per jet leg) |
+| showers | the same in all 60 events (the background is not touched) |
+| jet-leg surfaces: cells, pion yield, ⟨pT⟩ | within 1.6e-5, 3.8e-6, 1.3e-5 |
+| wake, pion dN/dy, per event | mean −0.002 ± 0.001 %, rms 0.007 %, at most 0.03 % |
+| wake summed over the events: pion dN/dy, Σp<sub>T</sub> | −0.002 %, −0.004 % |
+
+**Gain** (the scan's job, 1 background and 10 jet legs; measured in a build that also has the
+fused viscous kernel of glacier-hic/MUSIC4GPU#33): GPU kernel time per jet event 1.99 → 1.17 s
+(×0.59). The step kernels follow the blocks the jet legs evolve: averaged over the job's
+substeps, the background's included, `gpu_make_delta_qi_sym` takes 683 instead of 1,397 µs and
+the viscous update 631 instead of 969 µs. `gpu_active_mark` and `gpu_active_freeze` cost 1 %.
+With `kt_face_flux` as well (#34): 1.04 s, ×0.43 of the 2.41 s before the three changes.
+Five such jobs sharing the GB10 (MPS, 4 threads each, 60 events per job, hadrons made in the
+job): 1,370 → 2,190 events/h, 11.0 → 6.6 s per jet event in a job;
+the GPU is then 85 % busy instead of 94 %.
+
+**Metal** (M3 Max, 2026-12-22; 100 × 100 × 60 grid, 2 backgrounds and 6 jet legs, 0.1 with
+halo 4): MUSIC_2 starts from the checkpoint in every event and evolves 31–33 % of its blocks;
+backgrounds, droplets and final partons are bit-identical to the whole grid's; jet-leg
+surfaces within 4 of 1.1 M cells, pion yield within 4e-7, the wake within 0.008 % per event;
+the job takes 26.8 instead of 33.0 s. `active_region_eps` 0.3 gives the warning and the whole
+grid's output bit for bit. A region for the background as well pays there: 1e-5 for the
+background, with halo 4 so that its region contains the jet leg's, made a 3-event job 12.4 s,
+against 12.9 s with the jet leg's region alone and 15.8 s on the whole grid. With the first
+block's default halo of 3 the jet leg's halo 4 is not contained, and the jet leg runs from
+τ₀.
+
+**Only for jobs that do not keep the jet leg's evolution.** Outside its region the jet leg's
+cells are frozen, so a stored wake field e<sub>jet</sub> − e<sub>bg</sub> would be wrong in the
+dilute part: glacier's `run_prod_jet.py` takes the setting only with `--hadrons-only` or
+`--particlize-only`. The background's own region (if any) has to contain the jet leg's, by the
+rule above.
+
+Not done: letting frozen cells dilute as their neighbours do (or taking the background's
+values for them), which would remove the stale shell and allow a threshold near
+e<sub>fo</sub> with a small halo (25–33 % of the blocks instead of 46 %).
+
 ## Phase 9 — Two conservation fixes, on by default (2026-11-17)
 
 Two rules of the step differed from what conservation (or the CPU) asks for. Both are fixed
