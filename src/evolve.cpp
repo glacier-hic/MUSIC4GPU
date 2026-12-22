@@ -208,6 +208,32 @@ void Evolve::late_step_restore() {
 
 //! Everything that must agree between the run that takes a checkpoint and
 //! the run that starts from it, as "name=value;" fields (exact: hexfloat).
+// The active region's fields of a checkpoint key ("name=value;"), for
+// resume_rejection: a run may start from the state of a run that evolved a
+// larger region, so they are compared by what they mean, not as text.
+namespace {
+const char* const kRegionKeyFields[] = {
+    "active_region_eps=", "active_region_halo=", "active_region_dtau="};
+
+std::string key_without_region(std::string key) {
+    for (const char* name : kRegionKeyFields) {
+        const std::size_t a = key.find(name);
+        if (a == std::string::npos) continue;
+        const std::size_t e = key.find(';', a);
+        key.erase(a, e == std::string::npos ? std::string::npos : e - a + 1);
+    }
+    return key;
+}
+
+// the value of a numeric field (the key is written with std::hexfloat, which
+// strtod reads); `missing` if the key has no such field
+double key_value(const std::string &key, const char* name, double missing) {
+    const std::size_t a = key.find(name);
+    if (a == std::string::npos) return missing;
+    return std::strtod(key.c_str() + a + std::strlen(name), nullptr);
+}
+}  // namespace
+
 std::string Evolve::checkpoint_key(Fields &arena) const {
     std::ostringstream k;
     k << std::hexfloat;
@@ -279,7 +305,29 @@ std::string Evolve::resume_rejection(const MusicCheckpoint &c,
     if (c.gpu_state_floats != advance.gpu_state_floats()
             && advance.gpu_state_floats() != 0)
         return "the GPU grids differ";
-    if (c.key != key) {
+    resume_other_region_.clear();
+    if (c.key != key && key_without_region(c.key) == key_without_region(key)) {
+        // Only the active region differs.  The checkpoint's state is good for
+        // this run if its run evolved every cell this run evolves: the whole
+        // grid, or a region with a threshold not above and a halo not below
+        // this run's.  This run then freezes the cells outside its own region
+        // at its first rebuild; up to the checkpoint its steps are the other
+        // run's, so it is not the run it would be from tau0 (the cells it
+        // would have frozen earlier were evolved).
+        const double c_eps  = key_value(c.key, "active_region_eps=", 0.);
+        const double c_halo = key_value(c.key, "active_region_halo=", 0.);
+        const bool contains = (c_eps <= 0.)
+            || (DATA.active_region_eps > 0. && c_eps <= DATA.active_region_eps
+                && c_halo >= DATA.active_region_halo);
+        std::ostringstream r;
+        r << "active_region_eps " << c_eps << " GeV/fm^3";
+        if (c_eps > 0.) r << ", halo " << c_halo;
+        if (!contains) {
+            return "the checkpoint's run evolved a smaller region ("
+                   + r.str() + ") than this run";
+        }
+        resume_other_region_ = r.str();
+    } else if (c.key != key) {
         // name the first differing field
         std::size_t a = 0;
         while (a < key.size() && a < c.key.size()) {
@@ -466,6 +514,10 @@ void Evolve::verify_checkpoint(const MusicCheckpoint &c, int it, double tau,
     } else {
         m << "DIFFERS from the checkpoint in";
         for (const auto &d : diff) m << " [" << d << "]";
+        if (!resume_other_region_.empty()) {
+            m << " (expected: the checkpoint's run had another active region, "
+              << resume_other_region_ << ")";
+        }
     }
     resume_status_ = m.str();
     music_message << resume_status_;
@@ -521,6 +573,30 @@ int Evolve::EvolveIt(Fields &arenaFieldsPrev, Fields &arenaFieldsCurr,
     FO_nBvsEta_.resize(arenaFieldsCurr.nEta(), 0);
     FO_nQvsEta_.resize(arenaFieldsCurr.nEta(), 0);
     FO_nSvsEta_.resize(arenaFieldsCurr.nEta(), 0);
+
+#ifdef MUSIC_USE_GPU
+    // C3: the active region's threshold has to lie below the freeze-out
+    // energy density.  A cell above e_fo that is not evolved would never
+    // freeze out: its matter would be missing on the surface, and the run
+    // would not end.  Above it the whole grid is evolved, with a warning.
+    {
+        bool region_ok = true;
+        if (DATA.active_region_eps > 0. && freezeout_flag == 1
+                && !epsFO_list.empty()) {
+            double eps_fo = epsFO_list[0];
+            for (const double e : epsFO_list) eps_fo = std::min(eps_fo, e);
+            if (DATA.active_region_eps >= eps_fo) {
+                region_ok = false;
+                music_message << "active_region_eps = " << DATA.active_region_eps
+                              << " GeV/fm^3 is not below the freeze-out energy "
+                              << "density (" << eps_fo << " GeV/fm^3): the whole "
+                              << "grid is evolved.";
+                music_message.flush("warning");
+            }
+        }
+        advance.active_region_allow(region_ok);
+    }
+#endif
 
     // main loop starts ...
     int    itmax = DATA.nt;
@@ -628,6 +704,10 @@ int Evolve::EvolveIt(Fields &arenaFieldsPrev, Fields &arenaFieldsCurr,
             std::ostringstream m;
             m << "started from the checkpoint at step " << c.it << " (tau = "
               << c.tau << " fm/c)";
+            if (!resume_other_region_.empty()) {
+                m << " of a run with another active region ("
+                  << resume_other_region_ << "): its steps up to there";
+            }
             resume_status_ = m.str();
         } else {
             resume_status_ = "run from tau0: the GPU state could not be restored";

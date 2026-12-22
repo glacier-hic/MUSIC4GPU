@@ -89,6 +89,9 @@ class Evolve {
     std::shared_ptr<const MusicCheckpoint> resume_from_;
     bool verify_resume_ = false;
     std::string resume_status_;
+    //! the active region of the checkpoint's run when this run starts from
+    //! a checkpoint taken with another one (resume_rejection); else empty
+    std::string resume_other_region_;
     std::string checkpoint_key(Fields &arena_initial) const;
     std::string resume_rejection(const MusicCheckpoint &c,
                                  const std::string &key, int iFreezeStart,

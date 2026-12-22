@@ -88,6 +88,7 @@ class Advance {
     // (active_region_report).
     bool        active_valid_     = false;
     bool        active_failed_    = false;
+    bool        active_allowed_   = true;   // false: this run's threshold is not usable
     double      active_next_tau_  = 0.;
     long        active_rebuilds_  = 0;
     double      active_frac_sum_  = 0.;
@@ -266,6 +267,9 @@ class Advance {
     // Cell updates since the last call in which the GPU set a non-finite
     // W^{mu nu} or Pi to 0 (0 on the CPU path).
     unsigned int nonfinite_count_gpu();
+    // C3: whether this run may use its active region (Evolve: no, if the
+    // threshold is not below the freeze-out energy density)
+    void active_region_allow(bool allow) { active_allowed_ = allow; }
     // C3: log the active region's share of the blocks over this run (if it
     // was on) and reset the statistics; called at the end of a run.
     void active_region_report();
