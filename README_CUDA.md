@@ -963,6 +963,58 @@ the build before.
 
 Metal: `has_viscous_fused()` is false, the four kernels run.
 
+## Phase 11 — The KT fluxes once per face (`kt_face_flux`, opt-in, 2026-12-22)
+
+After Phase 10 `gpu_make_delta_qi_sym` is 43 % of the step kernels' time. It computes the flux
+through every face twice, once in each of the two cells that share it: per cell 12
+reconstructions (each a Newton–Brent solve), 12 maximum speeds, and q = τT<sup>τα</sup> of 13
+cells. With the symmetric fallback (Phase 9) the two cells compute the same flux, so each face
+needs to be done once.
+
+**`gpu_ideal_faces`** (`kt_face_flux` 1) does that per block of 8 × 8 × 4 cells, in shared
+memory (41 KB), and goes on to the cell's update, so it replaces `gpu_make_delta_qi_sym` and
+`gpu_finalize_ideal`:
+
+0. q of the block's cells and of the two cells beyond it along each axis (a face needs four
+   cells in a row), once per cell, shared out over the threads;
+1. every cell's thread computes the cell's three upper faces (x, y, η);
+2. the block's lower faces, which are upper faces of cells of the blocks below it, are computed
+   again, one each by the block's first threads: 128 faces for 256 cells, by whole warps;
+3. every thread takes the divergence of its cell's six faces and goes on as
+   `gpu_finalize_ideal` (source terms, reconstruction of e and u).
+
+3.5 faces and q of 3 cells per cell instead of 6 and 13, and no `qi_out` in between. At the
+grid's edges the tile holds the clamped cells, so the edge faces are the ones
+`gpu_make_delta_qi` computes there.
+
+| per substep (GB10, the job of Phase 10) | fluxes per cell | `kt_face_flux` 1 |
+|---|---:|---:|
+| the ideal step | 1,696 µs (`delta_qi_sym` 1,401 + `finalize_ideal` 295) | 1,145 µs (−32 %) |
+| the same without the q tile (q recomputed for every face) | | 1,478 µs |
+| GPU kernel time per jet event, with Phase 10 | 1.99 s | 1.66 s (−16 %) |
+
+The first version computed each face's four q from the grid. It halved the reconstructions but
+gained only 13 %: since the solvers stop at float resolution the reconstructions are no longer
+most of this kernel, and a face on its own needs q of more cells (3.3 per face) than the
+per-cell kernel (2.2, the two faces of a direction sharing them). The tile is what makes the
+face scheme pay.
+
+**Not bit-identical, at float rounding.** The fluxes are the ones `gpu_make_delta_qi_sym`
+computes, but the compiler rounds the two kernels' arithmetic differently (FMA contraction),
+and the per-cell kernel's two copies of a face's flux can themselves differ in the last bit,
+while here the flux out of a cell is exactly the flux into its neighbour. Against the fluxes
+per cell, the same seed (three 0–10 % Au+Au backgrounds, 30 jet events): the same showers in
+all events; the backgrounds' surfaces within 10 of 1.06–1.17 M cells, their pions' smooth
+Cooper–Frye yield and ⟨pT⟩ within 1e-7, v₂ and v₃ within 8e-6; the jet legs' yields within
+1e-7 and the wake unchanged (0.00 %) where the active region is the same. That is the level of
+the solver stall break (Phase 7). Use one setting for all jobs of a campaign.
+
+Opt-in: with `kt_face_flux` 0 (the default) the fluxes are computed per cell, bit for bit as
+before (`gpu_finalize_ideal`'s body became `gpu_finalize_cell`, which both paths call; the job's
+hadron files are identical to the build before). `kt_face_flux` 1 with
+`symmetric_flux_fallback` 0 is refused with a warning (the faces' fluxes are the symmetric
+rule's). Metal: `has_ideal_faces()` is false, the fluxes per cell.
+
 ## Summary across phases (64×64×32, GB10 vs 20-thread CPU)
 
 | Phase | Change | Per-step speedup | Key kernel-level result |
