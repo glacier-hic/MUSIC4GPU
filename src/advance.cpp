@@ -1223,6 +1223,21 @@ bool Advance::try_gpu_advance(double tau, Fields &arenaFieldsPrev,
         }
         ideal_faces = false;
     }
+    if (ideal_faces && DATA.neta == 1) {
+        // One layer of cells: a cell's two eta faces lie on its block's edge,
+        // and the q tile has five layers for one, so the face kernel gains
+        // nothing over the per-cell ones and takes twice their time (GB10,
+        // 150 x 150 x 1: 198 against 96 us per substep).  The results agree
+        // at rounding level either way: the fluxes per cell.
+        static bool said = false;
+        if (!said) {
+            music_message << "[MUSIC-GPU] kt_face_flux 1: on a 2+1D grid the "
+                             "fluxes per cell are faster and are used.";
+            music_message.flush("info");
+            said = true;
+        }
+        ideal_faces = false;
+    }
 
     auto& mp = GPUPipelines::instance();
     mp.begin_batch();
