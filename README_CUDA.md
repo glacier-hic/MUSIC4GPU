@@ -916,7 +916,12 @@ grid's output bit for bit. A region for the background as well pays there: 1e-5 
 background, with halo 4 so that its region contains the jet leg's, made a 3-event job 12.4 s,
 against 12.9 s with the jet leg's region alone and 15.8 s on the whole grid. With the first
 block's default halo of 3 the jet leg's halo 4 is not contained, and the jet leg runs from
-τ₀.
+τ₀. With `--hadrons-only` (1 background, 3 jet events) the jet legs restart in the same way;
+the background's hadrons and the jet fragments are identical to the whole grid's and the jet
+legs' bulk has 417,458 against 417,455 hadrons. On a Mac running one job the GPU surface
+search and the GPU string fill add to the gain: a 3-event job takes 15.8 s on the whole grid,
+12.9 s with the jet leg's region, 10.9 s with `freeze_out_surface_gpu` and 10.2 s with
+`string_source_gpu` as well; every further jet on a background 2.2 instead of 3.6 s.
 
 **Only for jobs that do not keep the jet leg's evolution.** Outside its region the jet leg's
 cells are frozen, so a stored wake field e<sub>jet</sub> − e<sub>bg</sub> would be wrong in the
