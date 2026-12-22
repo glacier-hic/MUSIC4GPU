@@ -907,6 +907,12 @@ Five such jobs sharing the GB10 (MPS, 4 threads each, 60 events per job, hadrons
 job): 1,370 → 2,190 events/h, 11.0 → 6.6 s per jet event in a job;
 the GPU is then 85 % busy instead of 94 %.
 
+**On a discrete GPU** (RTX 3090, nvcc 12.9, 2026-12-22, the scan's job): the jet legs evolve
+45–47 % of their blocks and start from the checkpoint in every event; the GPU kernel time per
+jet event falls from 1.16 to 0.70 s with the four viscous kernels (1.07 to 0.64 s with the
+fused one), ×0.60 as on the GB10. `gpu_active_mark` costs more there: 212–256 µs per call,
+10–12 % of the kernel time, against 38 µs and 1 % on the GB10. Why was not looked into.
+
 **Metal** (M3 Max, 2026-12-22; 100 × 100 × 60 grid, 2 backgrounds and 6 jet legs, 0.1 with
 halo 4): MUSIC_2 starts from the checkpoint in every event and evolves 31–33 % of its blocks;
 backgrounds, droplets and final partons are bit-identical to the whole grid's; jet-leg
