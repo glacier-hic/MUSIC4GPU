@@ -653,6 +653,12 @@ InitData read_in_parameters(std::string input_file) {
     tempinput = Util::StringFind4(input_file, "symmetric_flux_fallback");
     if (tempinput != "empty") istringstream(tempinput) >> temp_sym_fallback;
     parameter_list.symmetric_flux_fallback = temp_sym_fallback;
+    // kt_face_flux: see data.h (0, the default: the fluxes per cell; 1: once
+    // per face, GPU)
+    int temp_kt_face_flux = 0;
+    tempinput = Util::StringFind4(input_file, "kt_face_flux");
+    if (tempinput != "empty") istringstream(tempinput) >> temp_kt_face_flux;
+    parameter_list.kt_face_flux = temp_kt_face_flux;
     // quest_revert_as_cpu: see data.h (1, the default: the CPU's rule;
     // 0: the old GPU clamp)
     int temp_qr_cpu = 1;
@@ -1091,6 +1097,8 @@ void set_parameter(InitData &parameter_list, std::string parameter_name,
         parameter_list.late_tau_switch = value;
     if (parameter_name == "symmetric_flux_fallback")
         parameter_list.symmetric_flux_fallback = static_cast<int>(value);
+    if (parameter_name == "kt_face_flux")
+        parameter_list.kt_face_flux = static_cast<int>(value);
     if (parameter_name == "quest_revert_as_cpu")
         parameter_list.quest_revert_as_cpu = static_cast<int>(value);
     if (parameter_name == "active_region_eps")

@@ -102,6 +102,15 @@ typedef struct init_data {
     //! and energy and charges are not conserved there.  The two differ
     //! wherever a reconstruction fails.
     int symmetric_flux_fallback = 1;
+    //! KT fluxes on the GPU, once per face (CUDA; opt-in).  0 (the default):
+    //! every cell computes the fluxes through its six faces, so each face is
+    //! done twice (12 reconstructions per cell).  1: each face once
+    //! (gpu_ideal_faces), with the symmetric fallback's fluxes; needs
+    //! symmetric_flux_fallback 1.  The same scheme, but not the same bits:
+    //! float rounding (the compiler contracts the two kernels' arithmetic
+    //! differently), and the flux out of a cell is exactly the flux into its
+    //! neighbour.  The CPU path is not affected.
+    int kt_face_flux = 0;
     //! GPU shear regulator (QuestRevert): a negative pi^{mu nu} pi_{mu nu}
     //! sets W^{mu nu} to 0, as Advance::QuestRevert on the CPU does (1, the
     //! default since 2026-11-17).  0 (the old rule): the GPU kernels clamp it

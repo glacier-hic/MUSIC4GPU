@@ -89,6 +89,10 @@ public:
     void dispatch_viscous_fused(GPUGrid&, const MUSICGridParams&) {}
     bool viscous_check_keep(GPUGrid&) { return false; }
     long long viscous_check_compare(GPUGrid&) { return -1; }
+    // kt_face_flux (CUDA's gpu_ideal_faces) is not ported to Metal yet: the
+    // fluxes per cell.
+    static bool has_ideal_faces() { return false; }
+    void dispatch_ideal_faces(GPUGrid&, const MUSICGridParams&) {}
 
     // GPU max-reduction over snap_curr.  On Apple Silicon (coherent memory)
     // the managed buffers are directly readable on the CPU, so this scans

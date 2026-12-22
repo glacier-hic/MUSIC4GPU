@@ -1200,6 +1200,22 @@ bool Advance::try_gpu_advance(double tau, Fields &arenaFieldsPrev,
     }
     const bool four_kernels = !viscous_fused;
 
+    // kt_face_flux 1: the KT fluxes once per face (gpu_ideal_faces) instead
+    // of gpu_make_delta_qi_sym and gpu_finalize_ideal.  The faces' fluxes are
+    // the symmetric fallback's, so it needs symmetric_flux_fallback 1.
+    bool ideal_faces = (DATA.kt_face_flux == 1) && GPUPipelines::has_ideal_faces();
+    if (ideal_faces && DATA.symmetric_flux_fallback != 1) {
+        static bool warned = false;
+        if (!warned) {
+            music_message << "[MUSIC-GPU] kt_face_flux 1 needs "
+                             "symmetric_flux_fallback 1: the fluxes are "
+                             "computed per cell.";
+            music_message.flush("warning");
+            warned = true;
+        }
+        ideal_faces = false;
+    }
+
     auto& mp = GPUPipelines::instance();
     mp.begin_batch();
       if (four_kernels) {
@@ -1210,8 +1226,12 @@ bool Advance::try_gpu_advance(double tau, Fields &arenaFieldsPrev,
       if (four_kernels && p.turn_on_bulk == 1) mp.dispatch_uprhs(gpu_grid_, p);
       gpu_grid_.sym_fallback = (DATA.symmetric_flux_fallback == 1);
       gpu_grid_.quest_revert_cpu = (DATA.quest_revert_as_cpu == 1);
-      mp.dispatch_delta_qi(gpu_grid_, p);
-      mp.dispatch_finalize_ideal(gpu_grid_, p);
+      if (ideal_faces) {
+          mp.dispatch_ideal_faces(gpu_grid_, p);
+      } else {
+          mp.dispatch_delta_qi(gpu_grid_, p);
+          mp.dispatch_finalize_ideal(gpu_grid_, p);
+      }
       if (viscous_compare) {
           // the fused kernel's W^{mu nu} and Pi aside, then the four kernels'
           // over them (the state that is kept), then the comparison.  A
