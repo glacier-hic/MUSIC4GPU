@@ -3,6 +3,7 @@
 #define SRC_EVOLVE_H_
 
 #include <memory>
+#include <utility>
 #include <vector>
 #include "util.h"
 #include "data.h"
@@ -143,6 +144,18 @@ class Evolve {
     ~Evolve() {clearSurfaceCellVector();}
 
     void clearSurfaceCellVector() {surfaceCellVec_.clear();}
+    //! The surface vector's storage, emptied, for the next run's Evolve
+    //! (MUSIC::new_evolve): a freeze-out surface is ~140 MB for a 0-10 %
+    //! Au+Au leg, and growing a new vector to that size in every run costs
+    //! its copies and the page faults of about twice its size.
+    std::vector<SurfaceCell> take_surface_storage() {
+        surfaceCellVec_.clear();
+        return std::move(surfaceCellVec_);
+    }
+    void give_surface_storage(std::vector<SurfaceCell> &&storage) {
+        storage.clear();
+        surfaceCellVec_ = std::move(storage);
+    }
     long get_number_of_surface_cells() const {return(surfaceCellVec_.size());}
     void get_surface_cell_with_index(const long i, SurfaceCell &cell_i) {
         cell_i = surfaceCellVec_[i];

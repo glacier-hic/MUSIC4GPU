@@ -118,6 +118,14 @@ bool FreezeoutGPU::find(GPUGrid& gpu, const void* kept, GPUFreezeoutParams p,
         return false;
     m.host_list.clear();
     for (int q = 0; q < ncubes; ++q) {
+        // nearly all cubes are not crossed (flag 0): eight of them at a time
+        while (q + 8 <= ncubes) {
+            unsigned long long w;
+            std::memcpy(&w, &m.host_flags[q], 8);
+            if (w != 0) break;
+            q += 8;
+        }
+        if (q >= ncubes) break;
         const unsigned char f = m.host_flags[q];
         if (f == 2) m.host_list.push_back(q);
         else if (f == 1) r.nonfinite++;
