@@ -961,7 +961,24 @@ and with `MUSIC_VISCOUS_FUSED=0` the job's hadron files (bulk of both legs, jet 
 both legs' freeze-out surfaces (12.5 M cells with their π<sup>μν</sup> and Π) are identical to
 the build before.
 
-Metal: `has_viscous_fused()` is false, the four kernels run.
+**Metal: ported, not yet compiled or run on a Mac.** `gpu_viscous_fused(_cpu)` is in
+`music_kernels.metal` with `dispatch_viscous_fused` and the two check calls in
+`MetalPipelines.mm`, written on a machine without a Metal compiler. As C++ against a stand-in
+for `metal_stdlib` the kernel gives the four Metal kernels' result bit for bit (FMA contraction
+off), also with partial threadgroups and the active region. What is open on a Mac:
+- **whether it compiles**: an error anywhere in `music_kernels.metal` leaves no metallib, so
+  build and run the existing tests before anything else;
+- **bit-identity**: MSL has no `__noinline__` and no `__fmul_rn`, so of the three precautions
+  above only the update's own buffer bindings (3–6) remain. If Metal's fast math contracts the
+  fused kernel differently, the self-test finds it in a process's first substeps and the run
+  goes on with the four kernels, with a warning; `MUSIC_VISCOUS_FUSED=check` counts the floats;
+- the Metal cell functions are copies of the four kernels' bodies (those kernels are
+  untouched), so a later change to one has to be made in both;
+- `viscous_check_compare` commits the open batch, waits and counts on the host (shared
+  memory), where CUDA counts on the GPU.
+
+A metallib without the kernel (an older one) makes `dispatch_viscous_fused` dispatch the four
+kernels. `MUSIC_VISCOUS_FUSED=0` runs none of the new code.
 
 ## Phase 11 — The KT fluxes once per face (`kt_face_flux`, opt-in, 2026-12-22)
 
@@ -1023,7 +1040,19 @@ Opt-in: with `kt_face_flux` 0 (the default) the fluxes are computed per cell, bi
 before (`gpu_finalize_ideal`'s body became `gpu_finalize_cell`, which both paths call; the job's
 hadron files are identical to the build before). `kt_face_flux` 1 with
 `symmetric_flux_fallback` 0 is refused with a warning (the faces' fluxes are the symmetric
-rule's). Metal: `has_ideal_faces()` is false, the fluxes per cell.
+rule's).
+
+**Metal: ported, not yet compiled or run on a Mac.** `gpu_ideal_faces` in
+`music_kernels.metal` works on threadgroups of 8 × 8 × 2 cells, not 8 × 8 × 4: the tile and the
+faces of the larger block need 41 KB of threadgroup memory, and Apple GPUs give a kernel 32 KB.
+The smaller block holds 26.9 KB and costs q of 6.75 cells and 3.75 faces per cell instead of
+4.5 and 3.5. The active region's flag is that of the 8 × 8 × 4 block the threadgroup lies in.
+As C++ against a stand-in for `metal_stdlib` it gives `gpu_make_delta_qi_sym` +
+`gpu_finalize_ideal`'s result bit for bit with FMA contraction off (6e-7 with it on), for
+N<sub>η</sub> 1–3, partial threadgroups and the active region. Open on a Mac: whether the
+threadgroup arrays declared in the kernel and passed to `gpu_kt_face` compile, how many
+threadgroups run at once with 27 KB each (the speed), and the comparison with `kt_face_flux` 0.
+Without a usable pipeline `dispatch_ideal_faces` dispatches the per-cell kernels.
 
 ## Summary across phases (64×64×32, GB10 vs 20-thread CPU)
 
