@@ -2423,6 +2423,851 @@ kernel void gpu_first_rk_step_w_full_cpu(
     gpu_first_rk_step_w_full_body<true>(Wmunu_curr, pi_b_curr, u_curr, Wmunu_prev, pi_b_prev, u_prev, epsilon_curr, epsilon_prev, u_future, uwrhs_in, theta_in, a_in, sigma_in, Wmunu_future, pi_b_future, eos_P, eos_s, eos_T, eos_dPde, uprhs_in, params, eos_p, epsilon_future, rhob_future, nonfinite_count, active_blk, active_on, gid, tgp, ntg);
 }
 
+// ── gpu_viscous_fused ────────────────────────────────────────────────────────
+//
+// Port of the CUDA kernel gpu_viscous_fused (music_kernels.cu): gpu_make_du,
+// gpu_make_uwrhs, gpu_make_uprhs and gpu_first_rk_step_w_full in one kernel.
+// theta, a^mu, sigma^{mu nu} and the two advection fluxes stay in registers
+// instead of going through theta_buf, a_buf, sigma_buf, uwrhs_out and
+// uprhs_out (21 floats per cell written and read back), and snap_curr's u is
+// read by one kernel instead of four.  Runs after gpu_finalize_ideal, as
+// gpu_first_rk_step_w_full does (it reads snap_future's u and e).
+//
+// NOT YET COMPILED OR RUN ON A MAC: written on Linux, without a Metal
+// compiler.
+//
+// The four kernels above stay as they are.  The cell functions below
+// (gpu_uwrhs_cell, gpu_uprhs_cell, gpu_du_cell, gpu_w_full_cell) are copies of
+// their bodies in which theta, a^mu, sigma^{mu nu} and the two fluxes are
+// values instead of buffers, so a change to one of the four kernels has to be
+// made in its copy too.
+//
+// On CUDA the fused kernel gives the four kernels' result bit for bit, but
+// only with three precautions against the compiler's FMA contractions
+// (a * b + c * d becomes an FMA of either product, depending on the code
+// around it): gpu_uwrhs_cell is not inlined, the fluxes' final products are
+// rounded (__fmul_rn), and the update reads snap_curr and snap_prev's u through
+// pointers of its own.  MSL has no __noinline__ and no __fmul_rn, and Metal
+// compiles with fast math, so only the third is done here (buffers 3-6: the
+// buffers 0-2 and 9, bound a second time).  Whether the Metal compiler's
+// choices give the four kernels' bits is therefore not known.  Advance tests
+// it as it runs (advance.cpp: in a process's first substeps and in every
+// 512th after them both paths run, the four kernels' result is kept, and a
+// build in which the two differ goes on with the four kernels), and
+// MUSIC_VISCOUS_FUSED=check compares every substep.
+
+// gpu_uwrhs_cell: the body of gpu_make_uwrhs; out[k] is what it stores in
+// uwrhs_out.  (The CUDA function takes the grid and step values as scalars,
+// for its call; params is a reference into the constant buffer here.)
+inline void gpu_uwrhs_cell(
+        int ix, int iy, int ieta, int c,
+        device const float* Wmunu_curr,
+        device const float* u_curr,
+        constant MUSICGridParams& params,
+        thread float out[5])
+{
+    const int Nx     = params.Nx;
+    const int Ny     = params.Ny;
+    const int Neta   = params.Neta;
+    const int Ncells = params.Ncells;
+
+    const float delta[4] = {0.f,
+                            params.delta_x,
+                            params.delta_y,
+                            params.delta_eta * params.tau};
+    const float theta_l   = params.minmod_theta;
+    const float delta_tau = params.delta_tau;
+
+    // Stencil offsets in (x, y, eta) for the 3 directions
+    const int DX[3]   = {1, 0, 0};
+    const int DY[3]   = {0, 1, 0};
+    const int DETA[3] = {0, 0, 1};
+
+    // 5 shear indices: (1,1)=4, (1,2)=5, (1,3)=6, (2,2)=7, (2,3)=8
+    const int IDX_1D[5] = {4, 5, 6, 7, 8};
+
+    // Preload center-cell u
+    float u_c0 = u_curr[0 * Ncells + c];
+    float u_cd[3];   // u[1], u[2], u[3]
+    for (int d = 0; d < 3; d++) u_cd[d] = u_curr[(d + 1) * Ncells + c];
+
+    for (int k = 0; k < 5; k++) {
+        int idx_1d = IDX_1D[k];
+        float flux = 0.f;
+
+        for (int dir = 0; dir < 3; dir++) {
+            int direction = dir + 1;
+
+            int ip1 = clamped_cell(ix +   DX[dir], iy +   DY[dir],
+                                   ieta +   DETA[dir], Nx, Ny, Neta);
+            int ip2 = clamped_cell(ix + 2*DX[dir], iy + 2*DY[dir],
+                                   ieta + 2*DETA[dir], Nx, Ny, Neta);
+            int im1 = clamped_cell(ix -   DX[dir], iy -   DY[dir],
+                                   ieta -   DETA[dir], Nx, Ny, Neta);
+            int im2 = clamped_cell(ix - 2*DX[dir], iy - 2*DY[dir],
+                                   ieta - 2*DETA[dir], Nx, Ny, Neta);
+
+            // W^{mu nu}(c) and on neighbors
+            float W_c   = Wmunu_curr[idx_1d * Ncells + c];
+            float W_p1  = Wmunu_curr[idx_1d * Ncells + ip1];
+            float W_p2  = Wmunu_curr[idx_1d * Ncells + ip2];
+            float W_m1  = Wmunu_curr[idx_1d * Ncells + im1];
+            float W_m2  = Wmunu_curr[idx_1d * Ncells + im2];
+
+            // u^{direction} and u^0 on the same neighbors
+            float ud_c   = u_cd[dir];
+            float u0_c   = u_c0;
+            float ud_p1  = u_curr[direction * Ncells + ip1];
+            float u0_p1  = u_curr[0         * Ncells + ip1];
+            float ud_p2  = u_curr[direction * Ncells + ip2];
+            float u0_p2  = u_curr[0         * Ncells + ip2];
+            float ud_m1  = u_curr[direction * Ncells + im1];
+            float u0_m1  = u_curr[0         * Ncells + im1];
+            float ud_m2  = u_curr[direction * Ncells + im2];
+            float u0_m2  = u_curr[0         * Ncells + im2];
+
+            // f = W * u^direction,  g = W * u^0
+            float f_c   = W_c  * ud_c;    float g_c   = W_c  * u0_c;
+            float f_p1  = W_p1 * ud_p1;   float g_p1  = W_p1 * u0_p1;
+            float f_p2  = W_p2 * ud_p2;   float g_p2  = W_p2 * u0_p2;
+            float f_m1  = W_m1 * ud_m1;   float g_m1  = W_m1 * u0_m1;
+            float f_m2  = W_m2 * ud_m2;   float g_m2  = W_m2 * u0_m2;
+
+            // Half-cell uWmn (minmod-limited)
+            float uWphR = f_p1 - 0.5f * gpu_minmod_dx(f_p2, f_p1, f_c , theta_l);
+            float temp  = 0.5f * gpu_minmod_dx(f_p1, f_c , f_m1, theta_l);
+            float uWphL = f_c  + temp;
+            float uWmhR = f_c  - temp;
+            float uWmhL = f_m1 + 0.5f * gpu_minmod_dx(f_c , f_m1, f_m2, theta_l);
+
+            // Half-cell Wmn (minmod-limited)
+            float WphR = g_p1 - 0.5f * gpu_minmod_dx(g_p2, g_p1, g_c , theta_l);
+            float temp2 = 0.5f * gpu_minmod_dx(g_p1, g_c , g_m1, theta_l);
+            float WphL = g_c  + temp2;
+            float WmhR = g_c  - temp2;
+            float WmhL = g_m1 + 0.5f * gpu_minmod_dx(g_c , g_m1, g_m2, theta_l);
+
+            // Local wave speeds
+            float a   = fabs(ud_c ) / u0_c;
+            float ap1 = fabs(ud_p1) / u0_p1;
+            float am1 = fabs(ud_m1) / u0_m1;
+
+            float ax;
+            ax = max(a, ap1);
+            float HWph = ((uWphR + uWphL) - ax * (WphR - WphL)) * 0.5f;
+            ax = max(a, am1);
+            float HWmh = ((uWmhR + uWmhL) - ax * (WmhR - WmhL)) * 0.5f;
+
+            flux += -((HWph - HWmh) / delta[direction]);
+        }
+
+        out[k] = flux * delta_tau;
+    }
+}
+
+// gpu_uprhs_cell: the body of gpu_make_uprhs; returns what it stores in
+// uprhs_out.
+inline float gpu_uprhs_cell(
+        int ix, int iy, int ieta, int c,
+        device const float* pi_b_curr,
+        device const float* u_curr,
+        constant MUSICGridParams& params)
+{
+    const int Nx     = params.Nx;
+    const int Ny     = params.Ny;
+    const int Neta   = params.Neta;
+    const int Ncells = params.Ncells;
+
+    const float delta[4] = {0.f,
+                            params.delta_x,
+                            params.delta_y,
+                            params.delta_eta * params.tau};
+    const float theta_l   = params.minmod_theta;
+    const float delta_tau = params.delta_tau;
+
+    const int DX[3]   = {1, 0, 0};
+    const int DY[3]   = {0, 1, 0};
+    const int DETA[3] = {0, 0, 1};
+
+    float u_c0 = u_curr[0 * Ncells + c];
+    float u_cd[3];
+    for (int d = 0; d < 3; d++) u_cd[d] = u_curr[(d + 1) * Ncells + c];
+
+    float flux = 0.f;
+
+    for (int dir = 0; dir < 3; dir++) {
+        int direction = dir + 1;
+
+        int ip1 = clamped_cell(ix +   DX[dir], iy +   DY[dir],
+                               ieta +   DETA[dir], Nx, Ny, Neta);
+        int ip2 = clamped_cell(ix + 2*DX[dir], iy + 2*DY[dir],
+                               ieta + 2*DETA[dir], Nx, Ny, Neta);
+        int im1 = clamped_cell(ix -   DX[dir], iy -   DY[dir],
+                               ieta -   DETA[dir], Nx, Ny, Neta);
+        int im2 = clamped_cell(ix - 2*DX[dir], iy - 2*DY[dir],
+                               ieta - 2*DETA[dir], Nx, Ny, Neta);
+
+        // pi_b values
+        float pi_c   = pi_b_curr[c];
+        float pi_p1  = pi_b_curr[ip1];
+        float pi_p2  = pi_b_curr[ip2];
+        float pi_m1  = pi_b_curr[im1];
+        float pi_m2  = pi_b_curr[im2];
+
+        // u^direction and u^0 on the same neighbors
+        float ud_c   = u_cd[dir];
+        float u0_c   = u_c0;
+        float ud_p1  = u_curr[direction * Ncells + ip1];
+        float u0_p1  = u_curr[0         * Ncells + ip1];
+        float ud_p2  = u_curr[direction * Ncells + ip2];
+        float u0_p2  = u_curr[0         * Ncells + ip2];
+        float ud_m1  = u_curr[direction * Ncells + im1];
+        float u0_m1  = u_curr[0         * Ncells + im1];
+        float ud_m2  = u_curr[direction * Ncells + im2];
+        float u0_m2  = u_curr[0         * Ncells + im2];
+
+        // f = pi_b * u^direction,  g = pi_b * u^0
+        float f_c   = pi_c  * ud_c;    float g_c   = pi_c  * u0_c;
+        float f_p1  = pi_p1 * ud_p1;   float g_p1  = pi_p1 * u0_p1;
+        float f_p2  = pi_p2 * ud_p2;   float g_p2  = pi_p2 * u0_p2;
+        float f_m1  = pi_m1 * ud_m1;   float g_m1  = pi_m1 * u0_m1;
+        float f_m2  = pi_m2 * ud_m2;   float g_m2  = pi_m2 * u0_m2;
+
+        // Half-cell u·Pi (minmod-limited)
+        float uPiphR = f_p1 - 0.5f * gpu_minmod_dx(f_p2, f_p1, f_c , theta_l);
+        float temp   = 0.5f * gpu_minmod_dx(f_p1, f_c , f_m1, theta_l);
+        float uPiphL = f_c  + temp;
+        float uPimhR = f_c  - temp;
+        float uPimhL = f_m1 + 0.5f * gpu_minmod_dx(f_c , f_m1, f_m2, theta_l);
+
+        // Half-cell Pi (minmod-limited)
+        float PiphR = g_p1 - 0.5f * gpu_minmod_dx(g_p2, g_p1, g_c , theta_l);
+        float temp2 = 0.5f * gpu_minmod_dx(g_p1, g_c , g_m1, theta_l);
+        float PiphL = g_c  + temp2;
+        float PimhR = g_c  - temp2;
+        float PimhL = g_m1 + 0.5f * gpu_minmod_dx(g_c , g_m1, g_m2, theta_l);
+
+        // Wave speeds
+        float a   = fabs(ud_c ) / u0_c;
+        float ap1 = fabs(ud_p1) / u0_p1;
+        float am1 = fabs(ud_m1) / u0_m1;
+
+        float ax;
+        ax = max(a, ap1);
+        float HPiph = ((uPiphR + uPiphL) - ax * (PiphR - PiphL)) * 0.5f;
+        ax = max(a, am1);
+        float HPimh = ((uPimhR + uPimhL) - ax * (PimhR - PimhL)) * 0.5f;
+
+        flux += -((HPiph - HPimh) / delta[direction]);
+    }
+
+    return flux * delta_tau;
+}
+
+// gpu_du_cell: the body of gpu_make_du; the cell's theta, a^mu and
+// sigma^{mu nu} (the 10 components gpu_make_du stores in sigma_out, in that
+// order).
+inline void gpu_du_cell(
+        int ix, int iy, int ieta, int c,
+        device const float* u_curr,
+        device const float* u_prev,
+        constant MUSICGridParams& params,
+        thread float& theta_cell_out,
+        thread float a_loc[4],
+        thread float sigma_vec[10])
+{
+    const int Nx     = params.Nx;
+    const int Ny     = params.Ny;
+    const int Neta   = params.Neta;
+    const int Ncells = params.Ncells;
+
+    const float tau       = params.tau;
+    const float delta_tau = params.delta_tau;
+    const float theta_l   = params.minmod_theta;
+    const float delta[4]  = {0.f, params.delta_x, params.delta_y,
+                             params.delta_eta * tau};
+
+    // Load center-cell u^μ
+    float u[4];
+    for (int m = 0; m < 4; m++) u[m] = u_curr[m * Ncells + c];
+
+    // ── dUsup[m][n] = ∂^n u^m ────────────────────────────────────────────────
+    //
+    // dUsup_local[m][n]; m=0..3 row, n=0..3 column.
+    //   n=0   → ∂^τ u^m (backward time difference; with g^00=-1 sign flip)
+    //   n=1,2,3 → ∂^n u^m (spatial minmod stencil)
+    //   m=0 derived from u·∂u = 0 (transversality) after stencil pass.
+    float dUsup_local[4][4];
+    for (int m = 0; m < 4; m++)
+        for (int n = 0; n < 4; n++)
+            dUsup_local[m][n] = 0.f;
+
+    // Spatial stencil: m=1..3, direction=1..3
+    const int DX[3]   = {1, 0, 0};
+    const int DY[3]   = {0, 1, 0};
+    const int DETA[3] = {0, 0, 1};
+
+    for (int dir = 0; dir < 3; dir++) {
+        int direction = dir + 1;
+        int ip1 = clamped_cell(ix + DX[dir], iy + DY[dir],
+                               ieta + DETA[dir], Nx, Ny, Neta);
+        int im1 = clamped_cell(ix - DX[dir], iy - DY[dir],
+                               ieta - DETA[dir], Nx, Ny, Neta);
+        for (int m = 1; m <= 3; m++) {
+            float f   = u[m];
+            float fp1 = u_curr[m * Ncells + ip1];
+            float fm1 = u_curr[m * Ncells + im1];
+            dUsup_local[m][direction] =
+                gpu_minmod_dx(fp1, f, fm1, theta_l) / delta[direction];
+        }
+    }
+
+    // dUsup[0][n] from u^μ u_μ = -1  →  u_μ ∂^n u^μ = 0
+    for (int n = 1; n <= 3; n++) {
+        float f = 0.f;
+        for (int m = 1; m <= 3; m++)
+            f += dUsup_local[m][n] * u[m];
+        dUsup_local[0][n] = f / u[0];
+    }
+
+    // Time derivative: backward first-order; g^00 = -1 gives the minus sign.
+    for (int m = 0; m < 4; m++) {
+        float u_m_c = u[m];
+        float u_m_p = u_prev[m * Ncells + c];
+        dUsup_local[m][0] = -((u_m_c - u_m_p) / delta_tau);
+    }
+    // dUsup[0][0] from constraint (overwrites the literal time-diff value).
+    {
+        float f = 0.f;
+        for (int m = 1; m < 4; m++)
+            f += dUsup_local[m][0] * u[m];
+        dUsup_local[0][0] = f / u[0];
+    }
+
+    // ── theta = ∂_μ u^μ + u^0/τ ──────────────────────────────────────────────
+    // ∂_μ u^μ = -∂^0 u^0 + ∂^1 u^1 + ∂^2 u^2 + ∂^3 u^3
+    float theta_cell = (-dUsup_local[0][0] + dUsup_local[1][1]
+                        + dUsup_local[2][2] + dUsup_local[3][3]
+                        + u[0] / tau);
+    theta_cell_out = theta_cell;
+
+    // ── a^μ = u^ν ∂_ν u^μ (DumuVec components 0..3) ─────────────────────────
+    // ∂_ν = (-1, +1, +1, +1) * ∂^ν
+    for (int m = 0; m < 4; m++) {
+        float s = 0.f;
+        for (int n = 0; n < 4; n++) {
+            float tfac = (n == 0) ? -1.f : 1.f;
+            s += tfac * u[n] * dUsup_local[m][n];
+        }
+        a_loc[m] = s;
+    }
+
+    // ── σ^{μν} (matches calculate_velocity_shear_tensor) ────────────────────
+    //
+    // Spatial entries (a, b in [1..3], with a ≤ b):
+    //   σ[a][b] = ((∂^a u^b + ∂^b u^a)/2
+    //             − (gδ_{ab} + u^a u^b) θ/3
+    //             + u^0/τ δ_{a3} δ_{b3}
+    //             + u^3 u^0/(2τ) (δ_{a3} u^b + δ_{b3} u^a)
+    //             + (u^a a^b + u^b a^a)/2)
+    float sigma_local[4][4];
+    for (int a = 1; a < 4; a++) {
+        for (int b = a; b < 4; b++) {
+            float gfac = (a == b) ? 1.f : 0.f;
+            float g_a3 = (a == 3) ? 1.f : 0.f;
+            float g_b3 = (b == 3) ? 1.f : 0.f;
+            sigma_local[a][b] =
+                  (dUsup_local[a][b] + dUsup_local[b][a]) * 0.5f
+                - (gfac + u[a] * u[b]) * theta_cell / 3.f
+                + u[0] / tau * g_a3 * g_b3
+                + u[3] * u[0] / tau * 0.5f * (g_a3 * u[b] + g_b3 * u[a])
+                + (u[a] * a_loc[b] + u[b] * a_loc[a]) * 0.5f;
+            sigma_local[b][a] = sigma_local[a][b];
+        }
+    }
+
+    // σ[3][3] from tracelessness g_{μν} σ^{μν} = 0 (rewritten using
+    // transversality u_μ σ^{μν} = 0 to eliminate the σ[0][·] entries).
+    sigma_local[3][3] = (
+        ( 2.f * (  u[1] * u[2] * sigma_local[1][2]
+                 + u[1] * u[3] * sigma_local[1][3]
+                 + u[2] * u[3] * sigma_local[2][3])
+         - (u[0]*u[0] - u[1]*u[1]) * sigma_local[1][1]
+         - (u[0]*u[0] - u[2]*u[2]) * sigma_local[2][2])
+        / fmax(u[0]*u[0] - u[3]*u[3], 1e-10f));
+
+    // σ[0][a] from transversality u_μ σ^{μν} = 0
+    for (int a = 1; a < 4; a++) {
+        float s = 0.f;
+        for (int b = 1; b < 4; b++)
+            s += sigma_local[a][b] * u[b];
+        sigma_local[0][a] = s / u[0];
+    }
+    // σ[0][0]
+    {
+        float s = 0.f;
+        for (int a = 1; a < 4; a++)
+            s += sigma_local[0][a] * u[a];
+        sigma_local[0][0] = s / u[0];
+    }
+
+    // VelocityShearVec layout:
+    //   [0]=σ00 [1]=σ01 [2]=σ02 [3]=σ03
+    //   [4]=σ11 [5]=σ12 [6]=σ13
+    //   [7]=σ22 [8]=σ23
+    //   [9]=σ33
+    sigma_vec[0] = sigma_local[0][0];
+    sigma_vec[1] = sigma_local[0][1];
+    sigma_vec[2] = sigma_local[0][2];
+    sigma_vec[3] = sigma_local[0][3];
+    sigma_vec[4] = sigma_local[1][1];
+    sigma_vec[5] = sigma_local[1][2];
+    sigma_vec[6] = sigma_local[1][3];
+    sigma_vec[7] = sigma_local[2][2];
+    sigma_vec[8] = sigma_local[2][3];
+    sigma_vec[9] = sigma_local[3][3];
+}
+
+// turn_on_shear 0: W^{mu nu} and Pi of the new step are 0 (the early exit of
+// gpu_first_rk_step_w_full)
+inline bool gpu_w_full_shear_off(int c, constant MUSICGridParams& params,
+                                 device float* Wmunu_future,
+                                 device float* pi_b_future)
+{
+    if (params.turn_on_shear != 0) return false;
+    for (int m = 0; m < 14; m++)
+        Wmunu_future[m * params.Ncells + c] = 0.f;
+    pi_b_future[c] = 0.f;
+    return true;
+}
+
+// gpu_w_full_cell: the body of gpu_first_rk_step_w_full after that early exit.
+// theta, a^mu, sigma^{mu nu}, the advection fluxes of W (uwrhs5) and of Pi
+// (uprhs_val; used with turn_on_bulk 1 only) are values here, where
+// gpu_first_rk_step_w_full reads theta_in, a_in, sigma_in, uwrhs_in and
+// uprhs_in.  QR as there (quest_revert_as_cpu 1).
+template <bool QR>
+static inline void gpu_w_full_cell(
+    int c,
+    device const float*       Wmunu_curr,
+    device const float*       pi_b_curr,
+    device const float*       u_curr,
+    device const float*       Wmunu_prev,
+    device const float*       pi_b_prev,
+    device const float*       u_prev,
+    device const float*       epsilon_curr,
+    device const float*       epsilon_prev,
+    device const float*       u_future,
+    float                     theta,
+    thread const float        a_loc[4],
+    thread const float        sigma_vec[10],
+    thread const float        uwrhs5[5],
+    float                     uprhs_val,
+    device       float*       Wmunu_future,
+    device       float*       pi_b_future,
+    device const float*       eos_P,
+    device const float*       eos_s,
+    device const float*       eos_T,
+    device const float*       eos_dPde,
+    constant MUSICGridParams& params,
+    constant GPUEosParams&    eos_p,
+    device const float*       epsilon_future,
+    device const float*       rhob_future,
+    device atomic_uint*       nonfinite_count)
+{
+    const int Ncells = params.Ncells;
+
+    const int   rkf       = params.rk_flag;
+    const float dt        = params.delta_tau;
+    const float tau_now   = params.tau;   // tau + rk_flag * delta_tau
+    const float rk_norm   = 1.f / (1.f + (float)rkf);
+
+    // ── Load cell-local state ─────────────────────────────────────────────
+    float u_c[4], u_p[4], u_f[4];
+    for (int m = 0; m < 4; m++) {
+        u_c[m] = u_curr  [m * Ncells + c];
+        u_p[m] = u_prev  [m * Ncells + c];
+        u_f[m] = u_future[m * Ncells + c];
+    }
+
+    float Wc[14], Wp_cell[14];
+    for (int m = 0; m < 14; m++) {
+        Wc[m]      = Wmunu_curr[m * Ncells + c];
+        Wp_cell[m] = Wmunu_prev[m * Ncells + c];
+    }
+
+    // 4×4 matrix views (full Wmunu — only the upper-left 4×4 used here)
+    float W4[4][4];
+    W4[0][0]=Wc[0]; W4[0][1]=Wc[1]; W4[0][2]=Wc[2]; W4[0][3]=Wc[3];
+    W4[1][0]=Wc[1]; W4[1][1]=Wc[4]; W4[1][2]=Wc[5]; W4[1][3]=Wc[6];
+    W4[2][0]=Wc[2]; W4[2][1]=Wc[5]; W4[2][2]=Wc[7]; W4[2][3]=Wc[8];
+    W4[3][0]=Wc[3]; W4[3][1]=Wc[6]; W4[3][2]=Wc[8]; W4[3][3]=Wc[9];
+
+    // σ^{μν} as a 4×4 matrix (mirrors the W4 unpacking).
+    float s4[4][4];
+    s4[0][0]=sigma_vec[0]; s4[0][1]=sigma_vec[1]; s4[0][2]=sigma_vec[2]; s4[0][3]=sigma_vec[3];
+    s4[1][0]=sigma_vec[1]; s4[1][1]=sigma_vec[4]; s4[1][2]=sigma_vec[5]; s4[1][3]=sigma_vec[6];
+    s4[2][0]=sigma_vec[2]; s4[2][1]=sigma_vec[5]; s4[2][2]=sigma_vec[7]; s4[2][3]=sigma_vec[8];
+    s4[3][0]=sigma_vec[3]; s4[3][1]=sigma_vec[6]; s4[3][2]=sigma_vec[8]; s4[3][3]=sigma_vec[9];
+
+    float eps_src = (rkf == 0) ? epsilon_curr[c] : epsilon_prev[c];
+
+    // Current-cell pi_b — used by Coupling_to_Bulk in gpu_uW_source.  When
+    // bulk is disabled this is zero anyway, so the term collapses to 0.
+    float pi_c_curr = pi_b_curr[c];
+
+    // Scalar invariants (Wsigma = W^{μν} σ_{μν}, Wsquare = W^{μν} W_{μν})
+    // for the second-order terms.  Cheap once per cell; gates so we don't
+    // pay the cost when the second-order flag is off.
+    float Wsigma_scalar = 0.f;
+    float Wsquare       = 0.f;
+    if (params.include_second_order_terms == 1) {
+        Wsigma_scalar =
+              W4[0][0]*s4[0][0] + W4[1][1]*s4[1][1]
+            + W4[2][2]*s4[2][2] + W4[3][3]*s4[3][3]
+            - 2.f * (W4[0][1]*s4[0][1] + W4[0][2]*s4[0][2] + W4[0][3]*s4[0][3])
+            + 2.f * (W4[1][2]*s4[1][2] + W4[1][3]*s4[1][3] + W4[2][3]*s4[2][3]);
+        Wsquare =
+              W4[0][0]*W4[0][0] + W4[1][1]*W4[1][1]
+            + W4[2][2]*W4[2][2] + W4[3][3]*W4[3][3]
+            - 2.f * (W4[0][1]*W4[0][1] + W4[0][2]*W4[0][2] + W4[0][3]*W4[0][3])
+            + 2.f * (W4[1][2]*W4[1][2] + W4[1][3]*W4[1][3] + W4[2][3]*W4[2][3]);
+    }
+
+    // ── Shear update for idx_1d in {4..8} ─────────────────────────────────
+    float Wf[14];
+    for (int m = 0; m < 14; m++) Wf[m] = 0.f;
+
+    // (μ, ν) for the 5 shear indices.
+    const int MU_LIST[5] = {1, 1, 1, 2, 2};
+    const int NU_LIST[5] = {1, 2, 3, 2, 3};
+
+    for (int k = 0; k < 5; k++) {
+        int mu  = MU_LIST[k];
+        int nu  = NU_LIST[k];
+        int id  = WMUNU_IDX[mu][nu];     // 4, 5, 6, 7, or 8
+
+        float uwrhs_flux = uwrhs5[k];
+
+        float SW = gpu_uW_source(
+                       mu, nu, W4, s4, u_c, pi_c_curr,
+                       theta, eps_src,
+                       Wsigma_scalar, Wsquare,
+                       eos_P, eos_s, eos_T, eos_p, params, dt);
+
+        float w_rhs_geom = gpu_uWRHS_geom(W4, u_c, a_loc, mu, nu,
+                                          theta, tau_now, dt);
+        float w_rhs = uwrhs_flux + w_rhs_geom;
+
+        float tempf =
+              (1.f - (float)rkf) * (Wc[id] * u_c[0])
+            +        (float)rkf  * (Wp_cell[id] * u_p[0]);
+        tempf += SW * dt;
+        tempf += w_rhs;
+        tempf += (float)rkf * (Wc[id] * u_c[0]);
+        tempf *= rk_norm;
+
+        Wf[id] = tempf / u_f[0];
+    }
+
+    // ── Transversality / tracelessness ────────────────────────────────────
+    // W^{33}: re-make from traceless condition.
+    Wf[9] = ( 2.f * (  u_f[1]*u_f[2]*Wf[5]
+                     + u_f[1]*u_f[3]*Wf[6]
+                     + u_f[2]*u_f[3]*Wf[8])
+              - (u_f[0]*u_f[0] - u_f[1]*u_f[1]) * Wf[4]
+              - (u_f[0]*u_f[0] - u_f[2]*u_f[2]) * Wf[7])
+            / fmax(u_f[0]*u_f[0] - u_f[3]*u_f[3], 1.e-10f);
+
+    // W^{0μ} for μ = 1..3 via u_ν W^{μν} = 0.
+    for (int mu = 1; mu < 4; mu++) {
+        float s = 0.f;
+        for (int nu = 1; nu < 4; nu++)
+            s += Wf[WMUNU_IDX[mu][nu]] * u_f[nu];
+        Wf[mu] = s / u_f[0];
+    }
+    // W^{00} from transversality at μ=0.
+    {
+        float s = 0.f;
+        for (int nu = 1; nu < 4; nu++) s += Wf[nu] * u_f[nu];
+        Wf[0] = s / u_f[0];
+    }
+
+    // Baryon-diffusion components: zeroed (turn_on_diff == 0 in this v1).
+    for (int m = 10; m < 14; m++) Wf[m] = 0.f;
+
+    // ── Bulk pressure update (turn_on_bulk == 1 only) ─────────────────────
+    float pi_b_out;
+    if (params.turn_on_bulk == 1) {
+        float pi_c = pi_b_curr[c];
+        float pi_p = pi_b_prev[c];
+
+        // Make_uPRHS pre-pass: stencil flux (already pre-multiplied by Δτ).
+        // Add the per-cell algebraic tail.
+        float p_rhs = uprhs_val
+                    + (-(u_c[0] * pi_c) / tau_now + theta * pi_c) * dt;
+
+        // Source term (relaxation toward Navier-Stokes).
+        float SPi = gpu_uPi_source(pi_c, theta, eps_src, Wsigma_scalar,
+                                   eos_P, eos_dPde, eos_T, eos_p, params, dt);
+
+        // RK mixing — mirrors the FirstRKStepW assembly.
+        float tempf =
+              (1.f - (float)rkf) * (pi_c * u_c[0])
+            +        (float)rkf  * (pi_p * u_p[0]);
+        tempf += SPi * dt;
+        tempf += p_rhs;
+        tempf += (float)rkf * (pi_c * u_c[0]);
+        tempf *= rk_norm;
+        pi_b_out = tempf / u_f[0];
+    } else {
+        pi_b_out = 0.f;
+    }
+
+    // ── QuestRevert regulator (per-cell, no stencil) ──────────────────────
+    //
+    // GPU port of Advance::QuestRevert.  Active when the host sets
+    // do_quest_revert == 1 (i.e. Initial_profile not in {0, 1}).  Reduces
+    // the magnitude of W^{μν} and pi_b when they grow too large relative
+    // to the equilibrium scale, matching the CPU regulator that fires
+    // after FirstRKStepW.  Uses the future-state primitives (post-Newton)
+    // as the equilibrium reference.
+    if (params.do_quest_revert == 1) {
+        const float eps_scale     = 0.1f;
+        const float xi            = 0.05f;
+        const float rho_shear_max = 0.1f;
+        const float rho_bulk_max  = 0.1f;
+
+        float e_local = epsilon_future[c];
+        // Smoothstep factor: matches the CPU `1/(1+exp(-(e-eps)/xi)) - const`
+        float sig_e   = 1.f / (exp(-(e_local - eps_scale) / xi) + 1.f);
+        float sig_off = 1.f / (exp(eps_scale / xi)              + 1.f);
+        float factor  = 10.f * params.quest_revert_strength
+                            * (sig_e - sig_off);
+
+        // pisize = Σ g_μ g_ν W^{μν} · W^{μν} (with off-diagonal signs).
+        float pi00 = Wf[0], pi01 = Wf[1], pi02 = Wf[2], pi03 = Wf[3];
+        float pi11 = Wf[4], pi12 = Wf[5], pi13 = Wf[6];
+        float pi22 = Wf[7], pi23 = Wf[8];
+        float pi33 = Wf[9];
+        float pisize =
+              pi00*pi00 + pi11*pi11 + pi22*pi22 + pi33*pi33
+            - 2.f * (pi01*pi01 + pi02*pi02 + pi03*pi03)
+            + 2.f * (pi12*pi12 + pi13*pi13 + pi23*pi23);
+
+        float bulksize = 3.f * pi_b_out * pi_b_out;
+
+        float p_local  = gpu_P(e_local, eos_P, eos_p);
+        float eq_size  = e_local * e_local + 3.f * p_local * p_local;
+        eq_size        = max(eq_size, 1.e-30f);
+
+        // Shear regulator: division by `factor` reproduces the CPU sign
+        // convention (negative factor at low e ⇒ rho_shear < 0 ⇒ no reduction).
+        float rho_shear = sqrt(max(pisize, 0.f) / eq_size) / factor;
+        float rho_bulk  = sqrt(max(bulksize, 0.f) / eq_size) / factor;
+
+        // QR (quest_revert_as_cpu 1): a negative pi^{mu nu} pi_{mu nu} sets W
+        // to 0, as Advance::QuestRevert (sqrt of it is NaN there).  The clamp
+        // above leaves W unregulated in that cell.  The sign is tested
+        // directly (Metal compiles with fast math); QR is a template
+        // constant, so the default kernel is the old code.
+        bool zero_shear = isnan(rho_shear);
+        if (QR) zero_shear = zero_shear || !(pisize >= 0.f);
+        if (zero_shear) {
+            for (int m = 0; m < 10; m++) Wf[m] = 0.f;
+        } else if (rho_shear > rho_shear_max) {
+            float scale = rho_shear_max / rho_shear;
+            for (int m = 0; m < 10; m++) Wf[m] *= scale;
+        }
+        if (rho_bulk > rho_bulk_max) {
+            pi_b_out *= rho_bulk_max / rho_bulk;
+        }
+
+        (void)rhob_future;  // EOS at rhob=0 for this v1 — future µB needs Tier 4
+    }
+
+    // Non-finite guard (as in music_kernels.cu): an inf/NaN W^{mu nu} or Pi
+    // from an overflow in a very dilute cell would spread and freeze the grid;
+    // set it to 0 and count the cell update (MetalPipelines::
+    // read_and_reset_nonfinite).  Normal runs never get here.
+    {
+        bool bad_w = false;
+        for (int m = 0; m < 14; m++) bad_w |= !isfinite(Wf[m]);
+        const bool bad_pi = !isfinite(pi_b_out);
+        if (bad_w) for (int m = 0; m < 14; m++) Wf[m] = 0.f;
+        if (bad_pi) pi_b_out = 0.f;
+        if (bad_w || bad_pi)
+            atomic_fetch_add_explicit(nonfinite_count, 1u, memory_order_relaxed);
+    }
+
+    // ── Write outputs ─────────────────────────────────────────────────────
+    for (int m = 0; m < 14; m++)
+        Wmunu_future[m * Ncells + c] = Wf[m];
+    pi_b_future[c] = pi_b_out;
+}
+
+// The kernel's body: the three cell functions, then the update.  The same
+// order as in the CUDA kernel.
+template <bool QR>
+static inline void gpu_viscous_fused_body(
+    device const float*       Wmunu_curr,
+    device const float*       pi_b_curr,
+    device const float*       u_curr,
+    device const float*       Wmunu_curr_w,
+    device const float*       pi_b_curr_w,
+    device const float*       u_curr_w,
+    device const float*       u_prev_w,
+    device const float*       Wmunu_prev,
+    device const float*       pi_b_prev,
+    device const float*       u_prev,
+    device const float*       epsilon_curr,
+    device const float*       epsilon_prev,
+    device const float*       u_future,
+    device       float*       Wmunu_future,
+    device       float*       pi_b_future,
+    device const float*       eos_P,
+    device const float*       eos_s,
+    device const float*       eos_T,
+    device const float*       eos_dPde,
+    constant MUSICGridParams& params,
+    constant GPUEosParams&    eos_p,
+    device const float*       epsilon_future,
+    device const float*       rhob_future,
+    device atomic_uint*       nonfinite_count,
+    device const uchar*       active_blk,
+    constant uint&            active_on,
+    uint3 gid,
+    uint3 tgp,
+    uint3 ntg)
+{
+    if (gpu_block_inactive(active_blk, active_on, tgp, ntg)) return;
+    int ix   = (int)gid.x;
+    int iy   = (int)gid.y;
+    int ieta = (int)gid.z;
+    if (ix >= params.Nx || iy >= params.Ny || ieta >= params.Neta) return;
+
+    const int c = cell_idx(ix, iy, ieta, params.Nx, params.Ny);
+    if (gpu_w_full_shear_off(c, params, Wmunu_future, pi_b_future)) return;
+
+    float uwrhs5[5];
+    gpu_uwrhs_cell(ix, iy, ieta, c, Wmunu_curr, u_curr, params, uwrhs5);
+    float theta;
+    float a_loc[4];
+    float sigma_vec[10];
+    gpu_du_cell(ix, iy, ieta, c, u_curr, u_prev, params, theta, a_loc, sigma_vec);
+    const float uprhs_val = (params.turn_on_bulk == 1)
+        ? gpu_uprhs_cell(ix, iy, ieta, c, pi_b_curr, u_curr, params) : 0.f;
+
+    gpu_w_full_cell<QR>(c, Wmunu_curr_w, pi_b_curr_w, u_curr_w,
+                        Wmunu_prev, pi_b_prev, u_prev_w,
+                        epsilon_curr, epsilon_prev, u_future,
+                        theta, a_loc, sigma_vec, uwrhs5, uprhs_val,
+                        Wmunu_future, pi_b_future,
+                        eos_P, eos_s, eos_T, eos_dPde, params, eos_p,
+                        epsilon_future, rhob_future, nonfinite_count);
+}
+
+// Buffer bindings (must match MetalPipelines::dispatch_viscous_fused):
+//   0  Wmunu_curr    [14*Ncells]
+//   1  pi_b_curr     [Ncells]
+//   2  u_curr        [4*Ncells]
+//   3  Wmunu_curr_w  buffer 0 again
+//   4  pi_b_curr_w   buffer 1 again
+//   5  u_curr_w      buffer 2 again
+//   6  u_prev_w      buffer 9 again
+//   7  Wmunu_prev    [14*Ncells]
+//   8  pi_b_prev     [Ncells]
+//   9  u_prev        [4*Ncells]
+//  10  epsilon_curr  [Ncells]
+//  11  epsilon_prev  [Ncells]
+//  12  u_future      [4*Ncells]   (from gpu_finalize_ideal)
+//  13  Wmunu_future  [14*Ncells]  output
+//  14  pi_b_future   [Ncells]     output
+//  15  eos_P         [GPU_EOS_N]
+//  16  eos_s         [GPU_EOS_N]
+//  17  eos_T         [GPU_EOS_N]
+//  18  eos_dPde      [GPU_EOS_N]
+//  19  params
+//  20  eos_p
+//  21  epsilon_future [Ncells]
+//  22  rhob_future    [Ncells]
+//  23  nonfinite_count (the counter of gpu_first_rk_step_w_full's buffer 24)
+//  24  active_blk, 25 active_on (C3)
+kernel void gpu_viscous_fused(
+    device const float*       Wmunu_curr      [[buffer(0)]],
+    device const float*       pi_b_curr       [[buffer(1)]],
+    device const float*       u_curr          [[buffer(2)]],
+    // buffers 0-2 and 9 again: the update's own pointers (see above)
+    device const float*       Wmunu_curr_w    [[buffer(3)]],
+    device const float*       pi_b_curr_w     [[buffer(4)]],
+    device const float*       u_curr_w        [[buffer(5)]],
+    device const float*       u_prev_w        [[buffer(6)]],
+    device const float*       Wmunu_prev      [[buffer(7)]],
+    device const float*       pi_b_prev       [[buffer(8)]],
+    device const float*       u_prev          [[buffer(9)]],
+    device const float*       epsilon_curr    [[buffer(10)]],
+    device const float*       epsilon_prev    [[buffer(11)]],
+    device const float*       u_future        [[buffer(12)]],
+    device       float*       Wmunu_future    [[buffer(13)]],
+    device       float*       pi_b_future     [[buffer(14)]],
+    device const float*       eos_P           [[buffer(15)]],
+    device const float*       eos_s           [[buffer(16)]],
+    device const float*       eos_T           [[buffer(17)]],
+    device const float*       eos_dPde        [[buffer(18)]],
+    constant MUSICGridParams& params          [[buffer(19)]],
+    constant GPUEosParams&    eos_p           [[buffer(20)]],
+    // For QuestRevert: the future-state primitives (post-Newton).
+    device const float*       epsilon_future  [[buffer(21)]],
+    device const float*       rhob_future     [[buffer(22)]],
+    // cell updates with a non-finite W^{mu nu} or Pi set to 0
+    device atomic_uint*       nonfinite_count [[buffer(23)]],
+    device const uchar*       active_blk [[buffer(24)]],
+    constant uint&            active_on  [[buffer(25)]],
+    uint3 gid [[thread_position_in_grid]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint3 ntg [[threadgroups_per_grid]])
+{
+    gpu_viscous_fused_body<false>(Wmunu_curr, pi_b_curr, u_curr, Wmunu_curr_w, pi_b_curr_w, u_curr_w, u_prev_w, Wmunu_prev, pi_b_prev, u_prev, epsilon_curr, epsilon_prev, u_future, Wmunu_future, pi_b_future, eos_P, eos_s, eos_T, eos_dPde, params, eos_p, epsilon_future, rhob_future, nonfinite_count, active_blk, active_on, gid, tgp, ntg);
+}
+
+// the same with the CPU's shear regulator (quest_revert_as_cpu 1)
+kernel void gpu_viscous_fused_cpu(
+    device const float*       Wmunu_curr      [[buffer(0)]],
+    device const float*       pi_b_curr       [[buffer(1)]],
+    device const float*       u_curr          [[buffer(2)]],
+    // buffers 0-2 and 9 again: the update's own pointers (see above)
+    device const float*       Wmunu_curr_w    [[buffer(3)]],
+    device const float*       pi_b_curr_w     [[buffer(4)]],
+    device const float*       u_curr_w        [[buffer(5)]],
+    device const float*       u_prev_w        [[buffer(6)]],
+    device const float*       Wmunu_prev      [[buffer(7)]],
+    device const float*       pi_b_prev       [[buffer(8)]],
+    device const float*       u_prev          [[buffer(9)]],
+    device const float*       epsilon_curr    [[buffer(10)]],
+    device const float*       epsilon_prev    [[buffer(11)]],
+    device const float*       u_future        [[buffer(12)]],
+    device       float*       Wmunu_future    [[buffer(13)]],
+    device       float*       pi_b_future     [[buffer(14)]],
+    device const float*       eos_P           [[buffer(15)]],
+    device const float*       eos_s           [[buffer(16)]],
+    device const float*       eos_T           [[buffer(17)]],
+    device const float*       eos_dPde        [[buffer(18)]],
+    constant MUSICGridParams& params          [[buffer(19)]],
+    constant GPUEosParams&    eos_p           [[buffer(20)]],
+    // For QuestRevert: the future-state primitives (post-Newton).
+    device const float*       epsilon_future  [[buffer(21)]],
+    device const float*       rhob_future     [[buffer(22)]],
+    // cell updates with a non-finite W^{mu nu} or Pi set to 0
+    device atomic_uint*       nonfinite_count [[buffer(23)]],
+    device const uchar*       active_blk [[buffer(24)]],
+    constant uint&            active_on  [[buffer(25)]],
+    uint3 gid [[thread_position_in_grid]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint3 ntg [[threadgroups_per_grid]])
+{
+    gpu_viscous_fused_body<true>(Wmunu_curr, pi_b_curr, u_curr, Wmunu_curr_w, pi_b_curr_w, u_curr_w, u_prev_w, Wmunu_prev, pi_b_prev, u_prev, epsilon_curr, epsilon_prev, u_future, Wmunu_future, pi_b_future, eos_P, eos_s, eos_T, eos_dPde, params, eos_p, epsilon_future, rhob_future, nonfinite_count, active_blk, active_on, gid, tgp, ntg);
+}
+
 // ── Phase 2b: pack ideal-hydro evolution output on the GPU ────────────────────
 // One thread per down-sampled output cell.  Metal port of the CUDA
 // gpu_pack_evolution_ideal kernel (music_kernels.cu) and mirror of the host
