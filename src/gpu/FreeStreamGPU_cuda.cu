@@ -103,6 +103,7 @@ __global__ void fs_stream_tensor_2d(const float* __restrict__ z,
 bool fs_check(cudaError_t err, const char* what) {
     if (err == cudaSuccess) return true;
     fprintf(stderr, "[MUSIC-GPU] FreeStreamGPU %s: %s\n", what, cudaGetErrorString(err));
+    (void)cudaGetLastError();   // reported here: not the next launch's error
     return false;
 }
 
