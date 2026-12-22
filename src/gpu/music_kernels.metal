@@ -1158,8 +1158,11 @@ kernel void gpu_finalize_ideal(
 // a cell is here exactly the flux into its neighbour.  On CUDA the two paths
 // agree to float rounding, not bit for bit (the compiler's FMA contractions).
 //
-// NOT YET COMPILED OR RUN ON A MAC: written on Linux, without a Metal
-// compiler.
+// Written on Linux without a Metal compiler; built and run on an M3 Max on
+// 2026-12-22.  Against the fluxes per cell: surfaces within 6 of 1.1 M cells,
+// pion yield and <pT> within 3e-7, v2 within 7e-6, also with the active region
+// and in 2+1D.  But the ideal step takes 2,280 instead of 1,714 us per substep
+// there (+33 %): on Metal leave kt_face_flux 0.
 //
 // Threadgroups of 8 x 8 x 2 threads here, not the 8 x 8 x 4 of the other step
 // kernels and of the CUDA kernel.  Apple silicon GPUs have 32 KB of
@@ -2842,8 +2845,13 @@ kernel void gpu_first_rk_step_w_full_cpu(
 // read by one kernel instead of four.  Runs after gpu_finalize_ideal, as
 // gpu_first_rk_step_w_full does (it reads snap_future's u and e).
 //
-// NOT YET COMPILED OR RUN ON A MAC: written on Linux, without a Metal
-// compiler.
+// Written on Linux without a Metal compiler; built and run on an M3 Max on
+// 2026-12-22.  Not bit-identical to the four kernels there: about 13 % of the
+// floats differ in every substep, at rounding (where e > 0.05 GeV/fm^3 the rms
+// relative difference stays below 4e-4 for W and Pi up to tau = 10 fm/c;
+// surfaces within 4 of 1.1 M cells, pion yield within 2e-7).  Not faster
+// either (965 us against 892 us for the four, serialised).  On Metal Advance
+// therefore runs the four kernels unless MUSIC_VISCOUS_FUSED=1.
 //
 // The four kernels above stay as they are.  The cell functions below
 // (gpu_uwrhs_cell, gpu_uprhs_cell, gpu_du_cell, gpu_w_full_cell) are copies of

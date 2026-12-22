@@ -875,7 +875,7 @@ void MetalPipelines::dispatch_finalize_ideal(GPUGrid& gpu, const MUSICGridParams
 // and the ideal step's update in one kernel, in place of dispatch_delta_qi
 // (with the symmetric fallback) and dispatch_finalize_ideal.  Reads
 // snap_curr, dwmn (so after dispatch_w_source), snap_prev and qi_source_buf;
-// writes snap_future's e, rhob and u.  NOT YET COMPILED OR RUN ON A MAC.
+// writes snap_future's e, rhob and u.  Slower than the two on an M3 Max.
 //
 // Threadgroups of 8 x 8 x 2 threads, not 8 x 8 x 4: the kernel's threadgroup
 // memory is laid out for exactly that shape (IF_BX, IF_BY, IF_BZ in
@@ -1175,7 +1175,7 @@ void MetalPipelines::dispatch_uprhs(GPUGrid& gpu, const MUSICGridParams& params)
 // and gpu_first_rk_step_w_full in one kernel (music_kernels.metal).  Reads
 // snap_curr, snap_prev and snap_future's e and u (so after
 // dispatch_finalize_ideal); writes snap_future.Wmunu + snap_future.pi_b.
-// NOT YET COMPILED OR RUN ON A MAC.
+// Not faster than the four on an M3 Max, and not bit-identical to them.
 //
 // Without the kernel (see initialize) the four kernels are dispatched here
 // instead, so that MUSIC_VISCOUS_FUSED=1 still evolves W^{mu nu} and Pi.  The
@@ -1280,8 +1280,6 @@ void MetalPipelines::dispatch_viscous_fused(GPUGrid& gpu,
 // commits the open batch and waits.  No batch is open afterwards; Advance's
 // end_batch() and wait() then do nothing, and a dispatch after this call
 // would get a command buffer of its own.  -1 without a copy.
-//
-// NOT YET COMPILED OR RUN ON A MAC.
 
 bool MetalPipelines::viscous_check_keep(GPUGrid& gpu) {
     if (!ready_ || !pso_viscous_fused_ || !pso_viscous_fused_cpu_) return false;

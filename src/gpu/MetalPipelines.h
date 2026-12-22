@@ -87,7 +87,10 @@ public:
     // The viscous update as one kernel (gpu_viscous_fused), as CUDAPipelines:
     // dispatch_make_du, dispatch_uwrhs, dispatch_uprhs and
     // dispatch_first_rk_step_w_full in one, after dispatch_finalize_ideal.
-    // NOT YET COMPILED OR RUN ON A MAC (written without a Metal compiler).
+    // Run on an M3 Max (2026-12-22): the four kernels' result at rounding
+    // level, not bit for bit (about 13 % of the floats differ), and not
+    // faster; on Metal Advance therefore runs the four kernels unless
+    // MUSIC_VISCOUS_FUSED=1 (or check).
     // has_viscous_fused() says that this back-end has the kernel, not that
     // the loaded metallib does.  Without it (an older metallib, or a pipeline
     // that cannot run 8 x 8 x 4 threadgroups) dispatch_viscous_fused
@@ -112,7 +115,8 @@ public:
     // place of dispatch_delta_qi and dispatch_finalize_ideal, after
     // dispatch_w_source.  As CUDAPipelines, but on threadgroups of 8 x 8 x 2
     // threads (the threadgroup memory of Apple GPUs; see the kernel).
-    // NOT YET COMPILED OR RUN ON A MAC (written without a Metal compiler).
+    // Run on an M3 Max (2026-12-22): the per-cell fluxes' result at rounding
+    // level, but slower (the ideal step +33 %): leave kt_face_flux 0 on Metal.
     // has_ideal_faces() says that this back-end has the kernel, not that the
     // loaded metallib does.  Without a usable one (an older metallib, or a
     // pipeline that cannot run those threadgroups with their threadgroup
