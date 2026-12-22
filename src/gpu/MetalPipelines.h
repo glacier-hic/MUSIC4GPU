@@ -83,6 +83,12 @@ public:
     // Must be called after dispatch_w_source AND dispatch_delta_qi for the
     // same RK step; non-blocking, sync with wait().
     void dispatch_finalize_ideal(GPUGrid& gpu, const MUSICGridParams& params);
+    // The fused viscous kernel (CUDA's gpu_viscous_fused) is not ported to
+    // Metal yet: the four kernels run.
+    static bool has_viscous_fused() { return false; }
+    void dispatch_viscous_fused(GPUGrid&, const MUSICGridParams&) {}
+    bool viscous_check_keep(GPUGrid&) { return false; }
+    long long viscous_check_compare(GPUGrid&) { return -1; }
 
     // GPU max-reduction over snap_curr.  On Apple Silicon (coherent memory)
     // the managed buffers are directly readable on the CPU, so this scans

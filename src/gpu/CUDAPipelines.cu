@@ -93,6 +93,8 @@ CUDAPipelines::~CUDAPipelines() {
     if (gather_out_dev_)    cudaFree(gather_out_dev_);
     if (gather_cells_host_) cudaFreeHost(gather_cells_host_);
     if (gather_out_host_)   cudaFreeHost(gather_out_host_);
+    if (viscous_check_buf_)   cudaFree(viscous_check_buf_);
+    if (viscous_check_count_) cudaFree(viscous_check_count_);
     if (copy_event_) {
         cudaEventDestroy(static_cast<cudaEvent_t>(copy_event_));
         copy_event_ = nullptr;
@@ -658,6 +660,81 @@ void CUDAPipelines::dispatch_first_rk_step_w_full(GPUGrid& gpu,
         gpu.uprhs_out, params, gpu.eos_params,
         gpu.snap_future.epsilon, gpu.snap_future.rhob, ab);
     check_launch("gpu_first_rk_step_w_full");
+}
+
+// ── dispatch_viscous_fused ───────────────────────────────────────────────────
+
+void CUDAPipelines::dispatch_viscous_fused(GPUGrid& gpu,
+                                           const MUSICGridParams& params) {
+    if (!ready_) return;
+    auto stream = static_cast<cudaStream_t>(compute_stream_);
+    dim3 block, grid;
+    const unsigned char* ab = step_launch(gpu, max_block_threads_, block, grid);
+    (gpu.quest_revert_cpu ? gpu_viscous_fused_cpu
+                          : gpu_viscous_fused)<<<grid, block, 0, stream>>>(
+        gpu.snap_curr.Wmunu, gpu.snap_curr.pi_b, gpu.snap_curr.u,
+        gpu.snap_curr.Wmunu, gpu.snap_curr.pi_b, gpu.snap_curr.u,   // again: the update's own pointers
+        gpu.snap_prev.u,
+        gpu.snap_prev.Wmunu, gpu.snap_prev.pi_b, gpu.snap_prev.u,
+        gpu.snap_curr.epsilon, gpu.snap_prev.epsilon,
+        gpu.snap_future.u,
+        gpu.snap_future.Wmunu, gpu.snap_future.pi_b,
+        gpu.eos_P, gpu.eos_s, gpu.eos_T, gpu.eos_dPde,
+        params, gpu.eos_params,
+        gpu.snap_future.epsilon, gpu.snap_future.rhob, ab);
+    check_launch("gpu_viscous_fused");
+}
+
+// MUSIC_VISCOUS_FUSED=check.  viscous_check_keep: a copy of snap_future's
+// W^{mu nu} and Pi (what the four kernels wrote).  viscous_check_compare:
+// the number of floats in which snap_future (what gpu_viscous_fused wrote
+// since) differs from that copy; synchronizes the stream.  -1: no buffer.
+bool CUDAPipelines::viscous_check_keep(GPUGrid& gpu) {
+    if (!ready_) return false;
+    auto stream = static_cast<cudaStream_t>(compute_stream_);
+    const size_t nc = static_cast<size_t>(gpu.Ncells());
+    const size_t need = (GPU_WMUNU_COMPS + 1) * nc;
+    if (viscous_check_floats_ < need) {
+        if (viscous_check_buf_) cudaFree(viscous_check_buf_);
+        viscous_check_buf_ = nullptr;
+        viscous_check_floats_ = 0;
+        if (cudaMalloc(&viscous_check_buf_, need * sizeof(float)) != cudaSuccess) {
+            viscous_check_buf_ = nullptr;
+            return false;
+        }
+        viscous_check_floats_ = need;
+    }
+    if (!viscous_check_count_
+            && cudaMalloc(&viscous_check_count_, sizeof(unsigned int)) != cudaSuccess) {
+        viscous_check_count_ = nullptr;
+        return false;
+    }
+    return cudaMemcpyAsync(viscous_check_buf_, gpu.snap_future.Wmunu,
+                           GPU_WMUNU_COMPS * nc * sizeof(float),
+                           cudaMemcpyDefault, stream) == cudaSuccess
+        && cudaMemcpyAsync(viscous_check_buf_ + GPU_WMUNU_COMPS * nc,
+                           gpu.snap_future.pi_b, nc * sizeof(float),
+                           cudaMemcpyDefault, stream) == cudaSuccess;
+}
+
+long long CUDAPipelines::viscous_check_compare(GPUGrid& gpu) {
+    if (!ready_ || !viscous_check_buf_ || !viscous_check_count_) return -1;
+    auto stream = static_cast<cudaStream_t>(compute_stream_);
+    const long long nc = gpu.Ncells();
+    cudaMemsetAsync(viscous_check_count_, 0, sizeof(unsigned int), stream);
+    const int block = 256, grid = 1024;
+    gpu_count_bit_diff<<<grid, block, 0, stream>>>(
+        viscous_check_buf_, gpu.snap_future.Wmunu, GPU_WMUNU_COMPS * nc,
+        viscous_check_count_);
+    gpu_count_bit_diff<<<grid, block, 0, stream>>>(
+        viscous_check_buf_ + GPU_WMUNU_COMPS * nc, gpu.snap_future.pi_b, nc,
+        viscous_check_count_);
+    check_launch("gpu_count_bit_diff");
+    unsigned int n = 0u;
+    if (cudaMemcpyAsync(&n, viscous_check_count_, sizeof(n),
+                        cudaMemcpyDeviceToHost, stream) != cudaSuccess
+            || cudaStreamSynchronize(stream) != cudaSuccess) return -1;
+    return static_cast<long long>(n);
 }
 
 // ── C3: the active region (opt-in) ───────────────────────────────────────────

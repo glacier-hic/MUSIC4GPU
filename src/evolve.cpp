@@ -1056,6 +1056,7 @@ int Evolve::EvolveIt(Fields &arenaFieldsPrev, Fields &arenaFieldsCurr,
     // from a known-clean state.
     advance.sync_arena_from_gpu(*fpPrev, *fpCurr);
     advance.active_region_report();   // C3, if it was on
+    advance.viscous_check_report();   // MUSIC_VISCOUS_FUSED=check only
 #endif
     if (!DATA.boost_invariant) {
         std::ofstream FOinfo;
