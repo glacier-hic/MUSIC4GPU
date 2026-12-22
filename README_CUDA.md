@@ -1003,11 +1003,21 @@ face scheme pay.
 computes, but the compiler rounds the two kernels' arithmetic differently (FMA contraction),
 and the per-cell kernel's two copies of a face's flux can themselves differ in the last bit,
 while here the flux out of a cell is exactly the flux into its neighbour. Against the fluxes
-per cell, the same seed (three 0–10 % Au+Au backgrounds, 30 jet events): the same showers in
-all events; the backgrounds' surfaces within 10 of 1.06–1.17 M cells, their pions' smooth
-Cooper–Frye yield and ⟨pT⟩ within 1e-7, v₂ and v₃ within 8e-6; the jet legs' yields within
-1e-7 and the wake unchanged (0.00 %) where the active region is the same. That is the level of
-the solver stall break (Phase 7). Use one setting for all jobs of a campaign.
+per cell, the same seeds (six 0–10 % Au+Au backgrounds with 10 jet events each, both legs'
+freeze-out surfaces, smooth Cooper–Frye pions):
+
+| 6 backgrounds, 60 jet events | `kt_face_flux` 1 against 0, largest difference |
+|---|---|
+| showers (number and energy of the droplets) | the same in all 60 events |
+| backgrounds: surface cells (1.06–1.17 M) | 8.5e-6 (10 cells) |
+| backgrounds: pion yield, ⟨pT⟩ | 6e-8, 1.3e-7 |
+| backgrounds: v₂, v₃ (flow vectors, relative) | 2e-5, 8e-6 |
+| jet legs: surface cells, pion yield, ⟨pT⟩ | 7e-6, 1.4e-7, 2e-7 |
+| wake (jet leg − background, pion dN/dy), per event | rms 0.0014 %, at most 0.006 % |
+
+(The jet legs of these runs evolve an active region, the same in both. On the whole grid, one
+background with 10 jet events: yields within 1e-7, the wake within 0.002 %.) That is the level
+of the solver stall break (Phase 7). Use one setting for all jobs of a campaign.
 
 Opt-in: with `kt_face_flux` 0 (the default) the fluxes are computed per cell, bit for bit as
 before (`gpu_finalize_ideal`'s body became `gpu_finalize_cell`, which both paths call; the job's
