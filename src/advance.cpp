@@ -368,7 +368,7 @@ static bool env_flag(const char* name) {
 void Advance::active_region_step(double tau, int rk_flag, bool uploaded) {
     auto& mp = GPUPipelines::instance();
     gpu_grid_.active_on = false;
-    if (DATA.active_region_eps <= 0. || active_failed_) return;
+    if (DATA.active_region_eps <= 0. || active_failed_ || !active_allowed_) return;
     static const bool log = env_flag("MUSIC_ACTIVE_REGION_LOG");
     if (uploaded || !active_valid_) {
         active_region_tally(log);   // the last rebuild, before the reset drops it
