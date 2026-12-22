@@ -700,6 +700,7 @@ bool CUDAPipelines::viscous_check_keep(GPUGrid& gpu) {
         viscous_check_floats_ = 0;
         if (cudaMalloc(&viscous_check_buf_, need * sizeof(float)) != cudaSuccess) {
             viscous_check_buf_ = nullptr;
+            (void)cudaGetLastError();   // the caller handles it: not the next launch's error
             return false;
         }
         viscous_check_floats_ = need;
@@ -707,6 +708,7 @@ bool CUDAPipelines::viscous_check_keep(GPUGrid& gpu) {
     if (!viscous_check_count_
             && cudaMalloc(&viscous_check_count_, sizeof(unsigned int)) != cudaSuccess) {
         viscous_check_count_ = nullptr;
+        (void)cudaGetLastError();       // as above
         return false;
     }
     return cudaMemcpyAsync(viscous_check_buf_, gpu.snap_future.Wmunu,
