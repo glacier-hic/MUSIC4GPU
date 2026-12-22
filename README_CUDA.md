@@ -1044,6 +1044,12 @@ freeze-out surfaces, smooth Cooper–Frye pions):
 background with 10 jet events: yields within 1e-7, the wake within 0.002 %.) That is the level
 of the solver stall break (Phase 7). Use one setting for all jobs of a campaign.
 
+**3+1D only.** On a 2+1D grid (one cell in η) a cell's two η faces lie on its block's edge and
+the q tile has five layers for one, so the face kernel has nothing to share: it gives the
+per-cell kernels' result at rounding level there (the same surface cells, hadron counts
+within 1e-4), but takes 198 instead of 96 µs per substep (GB10, 150 × 150 × 1). With
+`kt_face_flux` 1 a 2+1D run therefore uses the fluxes per cell, and says so once.
+
 Opt-in: with `kt_face_flux` 0 (the default) the fluxes are computed per cell, bit for bit as
 before (`gpu_finalize_ideal`'s body became `gpu_finalize_cell`, which both paths call; the job's
 hadron files are identical to the build before). `kt_face_flux` 1 with
