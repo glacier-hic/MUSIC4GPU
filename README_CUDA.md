@@ -948,6 +948,19 @@ compared bit for bit on the GPU (`gpu_count_bit_diff`). A build in which they di
 to the four kernels, with the results it always had, and says so. `MUSIC_VISCOUS_FUSED=check`
 compares every substep of a run.
 
+**With nvcc 12 the two paths do not agree, and such a build falls back.** On an RTX 3090
+(nvcc 12.9.86, and the kernels alone with 12.4.131; sm_86; 2026-12-22) the self-test reports
+`the fused viscous kernel differs from the four kernels in this build (7 floats in substep 3):
+the four kernels are used`, and `check` counts 1.26 M differing floats in a background's 560
+substeps, about 3 in 10,000. There the default is therefore the four kernels, with the job's
+files bit for bit those of the MUSIC before. Forced with `MUSIC_VISCOUS_FUSED=1` the difference
+stays at rounding level (at most 6 of 1.14 M surface cells per event, the droplets' energies
+within 2e-6 GeV), and the viscous update takes 392 instead of 533 µs per substep (−27 %), the
+GPU kernel time per jet event 1.07 instead of 1.15 s. That is less than on the GB10 below: a
+discrete GPU's kernels are not bound by memory traffic. Making nvcc 12 agree as well (more
+`__noinline__`, or the remaining products pinned) is open; until then the fused kernel is an
+opt-in at rounding level on such builds.
+
 **Measured** (GB10, nvcc 13.0, the job above, `nsys`):
 
 | per substep | four kernels | `gpu_viscous_fused` |
