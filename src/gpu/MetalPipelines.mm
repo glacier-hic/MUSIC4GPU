@@ -46,6 +46,7 @@ MetalPipelines::~MetalPipelines() {
     if (viscous_check_buf_) { CFRelease(viscous_check_buf_); }
     if (pso_viscous_fused_cpu_) { CFRelease(pso_viscous_fused_cpu_); }
     if (pso_viscous_fused_)     { CFRelease(pso_viscous_fused_); }
+    if (pso_ideal_faces_)       { CFRelease(pso_ideal_faces_); }
     if (nonfinite_buf_) { CFRelease(nonfinite_buf_); }
     if (evo_pack_buf_) { CFRelease(evo_pack_buf_); }
     if (pso_active_freeze_) { CFRelease(pso_active_freeze_); }
@@ -321,6 +322,28 @@ bool MetalPipelines::initialize(const char* metallib_path) {
     if (!pso_viscous_fused_ || !pso_viscous_fused_cpu_) {
         fprintf(stderr, "[MUSIC-GPU] gpu_viscous_fused is not usable from this "
                         "library: the four viscous kernels run.\n");
+    }
+
+    // 14. kt_face_flux: gpu_ideal_faces.  Optional: without it (an older
+    // metallib), or if its pipeline cannot run threadgroups of 8 x 8 x 2
+    // threads with the kernel's threadgroup memory (26,880 bytes; Apple
+    // silicon GPUs have 32 KB), dispatch_ideal_faces dispatches the fluxes
+    // per cell (MetalPipelines.h).
+    {
+        id<MTLFunction> f = [lib newFunctionWithName:@"gpu_ideal_faces"];
+        id<MTLComputePipelineState> ps =
+            f ? [dev newComputePipelineStateWithFunction:f error:&err] : nil;
+        if (ps) pso_ideal_faces_ = (__bridge_retained void*)ps;
+        if (ps && ([ps maxTotalThreadsPerThreadgroup] < 8 * 8 * 2
+                   || [ps staticThreadgroupMemoryLength]
+                          > [dev maxThreadgroupMemoryLength])) {
+            CFRelease(pso_ideal_faces_);
+            pso_ideal_faces_ = nullptr;
+        }
+        if (!pso_ideal_faces_) {
+            fprintf(stderr, "[MUSIC-GPU] gpu_ideal_faces is not usable from this "
+                            "library: kt_face_flux 1 computes the fluxes per cell.\n");
+        }
     }
 
     // Non-finite counter for gpu_first_rk_step_w_full (buffer 24): one uint32,
@@ -835,6 +858,83 @@ void MetalPipelines::dispatch_finalize_ideal(GPUGrid& gpu, const MUSICGridParams
         (gpu.Nx()   + 7) / 8,
         (gpu.Ny()   + 7) / 8,
         (gpu.Neta() + 3) / 4
+    );
+
+    [enc dispatchThreadgroups:num_groups threadsPerThreadgroup:threads_per_group];
+    [enc endEncoding];
+    if (own_cb) {
+        [cb commit];
+        if (cmd_buf_) CFRelease(cmd_buf_);
+        cmd_buf_ = (__bridge_retained void*)cb;
+    }
+}
+
+// ── dispatch_ideal_faces ─────────────────────────────────────────────────────
+//
+// Dispatches gpu_ideal_faces (kt_face_flux 1): the KT fluxes once per face
+// and the ideal step's update in one kernel, in place of dispatch_delta_qi
+// (with the symmetric fallback) and dispatch_finalize_ideal.  Reads
+// snap_curr, dwmn (so after dispatch_w_source), snap_prev and qi_source_buf;
+// writes snap_future's e, rhob and u.  NOT YET COMPILED OR RUN ON A MAC.
+//
+// Threadgroups of 8 x 8 x 2 threads, not 8 x 8 x 4: the kernel's threadgroup
+// memory is laid out for exactly that shape (IF_BX, IF_BY, IF_BZ in
+// music_kernels.metal), and it takes the active region's flag from the
+// 8 x 8 x 4 block its threadgroup lies in.
+//
+// Without the kernel (see initialize) the fluxes per cell and the finalize
+// kernel are dispatched: what Advance does with kt_face_flux 0.
+
+void MetalPipelines::dispatch_ideal_faces(GPUGrid& gpu, const MUSICGridParams& params) {
+    if (!ready_) return;
+    if (!pso_ideal_faces_) {
+        dispatch_delta_qi(gpu, params);
+        dispatch_finalize_ideal(gpu, params);
+        return;
+    }
+
+    auto q   = (__bridge id<MTLCommandQueue>)        cmd_queue_;
+    auto pso = (__bridge id<MTLComputePipelineState>)pso_ideal_faces_;
+
+    int    n_handles = gpu.buf_handle_count();
+    void** handles   = gpu.buf_handle_ptr();
+    auto get_buf = [&](const float* ptr) -> id<MTLBuffer> {
+        return buffer_for_ptr(handles, n_handles, ptr);
+    };
+
+    const bool own_cb = (batch_cb_ == nullptr);
+    id<MTLCommandBuffer> cb = own_cb
+        ? [q commandBuffer]
+        : (__bridge id<MTLCommandBuffer>)batch_cb_;
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+
+    // Binding order — must match gpu_ideal_faces in music_kernels.metal.
+    [enc setBuffer:get_buf(gpu.snap_curr.epsilon)   offset:0 atIndex:0];
+    [enc setBuffer:get_buf(gpu.snap_curr.rhob)      offset:0 atIndex:1];
+    [enc setBuffer:get_buf(gpu.snap_curr.u)         offset:0 atIndex:2];
+    [enc setBuffer:get_buf(gpu.dwmn)                offset:0 atIndex:3];
+    [enc setBuffer:get_buf(gpu.snap_prev.epsilon)   offset:0 atIndex:4];
+    [enc setBuffer:get_buf(gpu.snap_prev.rhob)      offset:0 atIndex:5];
+    [enc setBuffer:get_buf(gpu.snap_prev.u)         offset:0 atIndex:6];
+    [enc setBuffer:get_buf(gpu.snap_future.epsilon) offset:0 atIndex:7];
+    [enc setBuffer:get_buf(gpu.snap_future.rhob)    offset:0 atIndex:8];
+    [enc setBuffer:get_buf(gpu.snap_future.u)       offset:0 atIndex:9];
+    [enc setBuffer:get_buf(gpu.eos_P)               offset:0 atIndex:10];
+    [enc setBuffer:get_buf(gpu.eos_dPde)            offset:0 atIndex:11];
+    [enc setBytes:&params          length:sizeof(params)          atIndex:12];
+    [enc setBytes:&gpu.eos_params  length:sizeof(gpu.eos_params)  atIndex:13];
+    [enc setBuffer:get_buf(gpu.qi_source_buf)       offset:0 atIndex:14];
+
+    // C3: the active-region flags (buffer 15) and active_on (16)
+    bind_active((__bridge void*)enc, gpu, 15);
+
+    // the kernel's shape: half an 8 x 8 x 4 block in eta
+    MTLSize threads_per_group = MTLSizeMake(8, 8, 2);
+    MTLSize num_groups = MTLSizeMake(
+        (gpu.Nx()   + 7) / 8,
+        (gpu.Ny()   + 7) / 8,
+        (gpu.Neta() + 1) / 2
     );
 
     [enc dispatchThreadgroups:num_groups threadsPerThreadgroup:threads_per_group];

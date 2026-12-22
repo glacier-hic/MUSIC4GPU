@@ -108,10 +108,18 @@ public:
     bool viscous_check_keep(GPUGrid& gpu);
     long long viscous_check_compare(GPUGrid& gpu);
 
-    // kt_face_flux (CUDA's gpu_ideal_faces) is not ported to Metal yet: the
-    // fluxes per cell.
-    static bool has_ideal_faces() { return false; }
-    void dispatch_ideal_faces(GPUGrid&, const MUSICGridParams&) {}
+    // kt_face_flux 1: the KT fluxes once per face (gpu_ideal_faces), in
+    // place of dispatch_delta_qi and dispatch_finalize_ideal, after
+    // dispatch_w_source.  As CUDAPipelines, but on threadgroups of 8 x 8 x 2
+    // threads (the threadgroup memory of Apple GPUs; see the kernel).
+    // NOT YET COMPILED OR RUN ON A MAC (written without a Metal compiler).
+    // has_ideal_faces() says that this back-end has the kernel, not that the
+    // loaded metallib does.  Without a usable one (an older metallib, or a
+    // pipeline that cannot run those threadgroups with their threadgroup
+    // memory) dispatch_ideal_faces dispatches dispatch_delta_qi and
+    // dispatch_finalize_ideal instead: the fluxes per cell.
+    static bool has_ideal_faces() { return true; }
+    void dispatch_ideal_faces(GPUGrid& gpu, const MUSICGridParams& params);
 
     // GPU max-reduction over snap_curr.  On Apple Silicon (coherent memory)
     // the managed buffers are directly readable on the CPU, so this scans
@@ -212,6 +220,8 @@ private:
     void*  pso_delta_qi_  = nullptr;  // id<MTLComputePipelineState>
     void*  pso_delta_qi_sym_ = nullptr;  // the same, symmetric_flux_fallback
     void*  pso_finalize_  = nullptr;  // id<MTLComputePipelineState>
+    // gpu_ideal_faces; null if the metallib has no usable one
+    void*  pso_ideal_faces_ = nullptr;  // id<MTLComputePipelineState>
     void*  pso_uwrhs_     = nullptr;  // id<MTLComputePipelineState>
     void*  pso_make_du_   = nullptr;  // id<MTLComputePipelineState>
     void*  pso_w_full_cpu_ = nullptr;  // the same, quest_revert_as_cpu

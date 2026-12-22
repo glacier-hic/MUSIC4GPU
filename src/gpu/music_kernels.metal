@@ -1137,6 +1137,415 @@ kernel void gpu_finalize_ideal(
         u_future[m * Ncells + c] = r.u[m];
 }
 
+// ── KT fluxes once per face (kt_face_flux 1) ─────────────────────────────────
+//
+// Port of the CUDA kernel gpu_ideal_faces (music_kernels.cu); it replaces
+// gpu_make_delta_qi_sym and gpu_finalize_ideal.  gpu_make_delta_qi computes
+// the flux through every face twice, once in each of the two cells that share
+// it.  With the symmetric fallback (symmetric_flux_fallback 1) the two cells
+// compute the same flux, so each face needs to be done once.  Per
+// threadgroup, in threadgroup memory:
+//   0. q = tau T^{tau alpha} of the threadgroup's cells and of the two cells
+//      beyond them along each axis (a face needs four cells in a row), once
+//      per cell;
+//   1. every cell's thread computes the cell's three upper faces (x, y, eta);
+//   2. the threadgroup's lower faces, which are upper faces of cells of the
+//      threadgroups below it, are computed again here, one each by its first
+//      threads;
+//   3. every thread takes the divergence of its cell's six faces and goes on
+//      as gpu_finalize_ideal (source terms, reconstruction of e and u).
+// The fluxes are the ones gpu_make_delta_qi_sym computes, and the flux out of
+// a cell is here exactly the flux into its neighbour.  On CUDA the two paths
+// agree to float rounding, not bit for bit (the compiler's FMA contractions).
+//
+// NOT YET COMPILED OR RUN ON A MAC: written on Linux, without a Metal
+// compiler.
+//
+// Threadgroups of 8 x 8 x 2 threads here, not the 8 x 8 x 4 of the other step
+// kernels and of the CUDA kernel.  Apple silicon GPUs have 32 KB of
+// threadgroup memory (MTLDevice maxThreadgroupMemoryLength; checked in
+// MetalPipelines::initialize), and q and the faces of an 8 x 8 x 4 block take
+// 41 KB.  For 8 x 8 x 2: q of 12 x 12 x 6 cells and 480 faces, 5 floats each,
+// 26,880 bytes.  MSL wants the sizes at compile time, so the shape is fixed
+// (IF_BX, IF_BY, IF_BZ below) and MetalPipelines::dispatch_ideal_faces has to
+// dispatch exactly this shape.  Per cell that is q of 6.75 cells and 3.75
+// faces (CUDA: 4.5 and 3.5; the fluxes per cell: 13 and 6).  That much
+// threadgroup memory may limit how many threadgroups the GPU runs at a time,
+// so whether this is faster than the fluxes per cell on an Apple GPU has to
+// be measured.
+//
+// The active region's flags stay those of the 8 x 8 x 4 blocks: a threadgroup
+// here is the lower or the upper half of one (gpu_block_inactive_half).
+// Neta < 2 (boost-invariant grids) needs nothing special: cells beyond the
+// grid are handled as in the last threadgroup of any axis (the tile holds the
+// clamped cells, the threads of cells outside the grid store nothing).
+
+// gpu_finalize_cell: the body of gpu_finalize_ideal, with q after the ideal
+// fluxes (what gpu_make_delta_qi stores in qi_out) as the values qi_in.
+inline void gpu_finalize_cell(
+        int c,
+        thread const float        qi_in[5],
+        device const float*       dwmn_buf,
+        device const float*       epsilon_curr,
+        device const float*       u_curr,
+        device const float*       epsilon_prev,
+        device const float*       rhob_prev,
+        device const float*       u_prev,
+        device       float*       e_future,
+        device       float*       rhob_future,
+        device       float*       u_future,
+        device const float*       eos_P,
+        device const float*       eos_dPde,
+        constant MUSICGridParams& params,
+        constant GPUEosParams&    eos_p,
+        device const float*       qi_source_in)
+{
+    const int Ncells = params.Ncells;
+
+    const int   rkf      = params.rk_flag;
+    const float dt       = params.delta_tau;
+    const float tau_org  = params.tau_orig;
+    const float tau_next = tau_org + dt;
+    const float rk_norm  = 1.f / (1.f + (float)rkf);
+
+    // Pre-load prev cell for the RK mixing term (only used when rkf > 0).
+    float u0p   = u_prev[c];                 // u_prev[0*Ncells + c]
+    float e_p   = epsilon_prev[c];
+    float rho_p = rhob_prev[c];
+    float P_p   = (rkf > 0) ? gpu_P(e_p, eos_P, eos_p) : 0.f;
+
+    const int has_src = params.has_hydro_source;
+
+    float qi[5];
+    for (int a = 0; a < 5; a++) {
+        float qv = qi_in[a]
+                 - dwmn_buf[a * Ncells + c] * dt;
+
+        // CPU-precomputed hydro source: tau_rk * j^alpha (already tau-scaled)
+        if (has_src) {
+            qv += qi_source_in[a * Ncells + c] * dt;
+        }
+
+        if (rkf > 0) {
+            float prev_TJb0;
+            if (a == 4) {
+                prev_TJb0 = rho_p * u0p;
+            } else if (a == 0) {
+                prev_TJb0 = (e_p + P_p) * u0p * u0p - P_p;
+            } else {
+                float ua_p = u_prev[a * Ncells + c];
+                prev_TJb0  = (e_p + P_p) * ua_p * u0p;
+            }
+            qv += (float)rkf * tau_org * prev_TJb0;
+        }
+        qi[a] = qv * rk_norm;
+    }
+
+    // Current cell primitives — used as Newton initial guess and revert fallback.
+    float u_c[4];
+    for (int m = 0; m < 4; m++) u_c[m] = u_curr[m * Ncells + c];
+    float e_c = epsilon_curr[c];
+
+    ReconstResult r = gpu_reconst(tau_next, qi, u_c, e_c, eos_P, eos_dPde, eos_p);
+
+    e_future   [c] = r.e;
+    rhob_future[c] = r.rhob;
+    for (int m = 0; m < 4; m++)
+        u_future[m * Ncells + c] = r.u[m];
+}
+
+// gpu_kt_face: the flux through the face between cell L and its neighbour
+// L + 1 in `direction` (1, 2, 3 = x, y, eta), from q of the cells L - 1 ...
+// L + 2 in the tile sQ (tL: L's index there, stride: the step along
+// `direction`, ntile: the tile's cells).  cL and cR are L's and L + 1's cells
+// of the grid, for the state a failed reconstruction falls back to.  At the
+// grid's edges the tile holds the clamped cells, as clamped_cell gives them,
+// which is what gpu_make_delta_qi computes there (L itself can lie one cell
+// below the grid).
+inline void gpu_kt_face(
+        int direction, int tL, int stride, int ntile, int cL, int cR,
+        threadgroup const float*  sQ,
+        device const float*       epsilon_curr,
+        device const float*       u_curr,
+        device const float*       eos_P,
+        device const float*       eos_dPde,
+        constant MUSICGridParams& params,
+        constant GPUEosParams&    eos_p,
+        thread float              F[5])
+{
+    const int Ncells  = params.Ncells;
+    const float tau   = params.tau;
+    const float theta = params.minmod_theta;
+
+    // the states left and right of the face: cell L's and cell L + 1's
+    // values, extrapolated to it with their minmod slopes
+    float qL[5], qR[5];
+    for (int alpha = 0; alpha < 5; alpha++) {
+        const int i0 = alpha * ntile + tL;
+        const float gm1 = sQ[i0 - stride];
+        const float g0  = sQ[i0];
+        const float g1  = sQ[i0 + stride];
+        const float g2  = sQ[i0 + 2 * stride];
+        qL[alpha] = g0 + 0.5f * gpu_minmod_dx(g1, g0, gm1, theta);
+        qR[alpha] = g1 - 0.5f * gpu_minmod_dx(g2, g1, g0,  theta);
+    }
+
+    // a state that cannot be reconstructed falls back to the cell on its side
+    // of the face (the symmetric fallback)
+    float u_0[4], u_1[4];
+    for (int m = 0; m < 4; m++) {
+        u_0[m] = u_curr[m * Ncells + cL];
+        u_1[m] = u_curr[m * Ncells + cR];
+    }
+    ReconstResult rL = gpu_reconst(tau, qL, u_0, epsilon_curr[cL],
+                                   eos_P, eos_dPde, eos_p);
+    ReconstResult rR = gpu_reconst(tau, qR, u_1, epsilon_curr[cR],
+                                   eos_P, eos_dPde, eos_p);
+
+    const float aL = gpu_max_speed(tau, direction, rL, eos_P, eos_dPde, eos_p);
+    const float aR = gpu_max_speed(tau, direction, rR, eos_P, eos_dPde, eos_p);
+    const float a  = max(aL, aR);
+
+    const float tf = (direction == 3) ? 1.f : tau;
+    for (int alpha = 0; alpha < 5; alpha++) {
+        float FL = gpu_get_TJb_reconst(rL, alpha, direction, tf, eos_P, eos_p);
+        float FR = gpu_get_TJb_reconst(rR, alpha, direction, tf, eos_P, eos_p);
+        F[alpha] = 0.5f * ((FL + FR) - a * (qR[alpha] - qL[alpha]));
+    }
+}
+
+// The threadgroup of gpu_ideal_faces (threads = cells), its tile of q (the
+// cells and two more on every side) and its faces.
+#define IF_BX 8
+#define IF_BY 8
+#define IF_BZ 2
+#define IF_NTHREADS (IF_BX * IF_BY * IF_BZ)
+#define IF_TX (IF_BX + 4)
+#define IF_TY (IF_BY + 4)
+#define IF_TZ (IF_BZ + 4)
+#define IF_NTILE (IF_TX * IF_TY * IF_TZ)
+#define IF_NFX ((IF_BX + 1) * IF_BY * IF_BZ)
+#define IF_NFY (IF_BX * (IF_BY + 1) * IF_BZ)
+#define IF_NFE (IF_BX * IF_BY * (IF_BZ + 1))
+
+// C3 for gpu_ideal_faces: the flag of the 8 x 8 x 4 block a threadgroup lies
+// in.  In x and y the threadgroups are the blocks (IF_BX = IF_BY = 8, so
+// ntg.x and ntg.y are the blocks' counts), in eta there are 4 / IF_BZ of them
+// per block.  The same for every thread of a threadgroup.
+inline bool gpu_block_inactive_half(device const uchar* active_blk, uint active_on,
+                                    uint3 tgp, uint3 ntg) {
+    return active_on != 0u
+        && active_blk[tgp.x + ntg.x * (tgp.y + ntg.y * ((tgp.z * IF_BZ) / 4u))] == 0;
+}
+
+// Dispatch with threadgroups of exactly IF_BX x IF_BY x IF_BZ threads on a
+// ceil(Nx/IF_BX) x ceil(Ny/IF_BY) x ceil(Neta/IF_BZ) grid, after
+// gpu_make_w_source (it reads dwmn_buf).
+//
+// Buffer bindings (must match MetalPipelines::dispatch_ideal_faces; from
+// buffer 3 on they are those of gpu_finalize_ideal, without its qi_buf):
+//   0  epsilon_curr  [Ncells]
+//   1  rhob_curr     [Ncells]
+//   2  u_curr        [4*Ncells]
+//   3  dwmn_buf      [5*Ncells]   viscous-source divergence
+//   4  epsilon_prev  [Ncells]     RK mixing: T^{alpha,0}(prev)
+//   5  rhob_prev     [Ncells]
+//   6  u_prev        [4*Ncells]
+//   7  e_future      [Ncells]     output
+//   8  rhob_future   [Ncells]     output
+//   9  u_future      [4*Ncells]   output
+//  10  eos_P         [GPU_EOS_N]
+//  11  eos_dPde      [GPU_EOS_N]
+//  12  params        (constant struct)
+//  13  eos_p         (constant struct)
+//  14  qi_source_in  [5*Ncells]
+//  15  active_blk, 16 active_on (C3)
+kernel void gpu_ideal_faces(
+    device const float*       epsilon_curr  [[buffer(0)]],
+    device const float*       rhob_curr     [[buffer(1)]],
+    device const float*       u_curr        [[buffer(2)]],
+    device const float*       dwmn_buf      [[buffer(3)]],
+    device const float*       epsilon_prev  [[buffer(4)]],
+    device const float*       rhob_prev     [[buffer(5)]],
+    device const float*       u_prev        [[buffer(6)]],
+    device       float*       e_future      [[buffer(7)]],
+    device       float*       rhob_future   [[buffer(8)]],
+    device       float*       u_future      [[buffer(9)]],
+    device const float*       eos_P         [[buffer(10)]],
+    device const float*       eos_dPde      [[buffer(11)]],
+    constant MUSICGridParams& params        [[buffer(12)]],
+    constant GPUEosParams&    eos_p         [[buffer(13)]],
+    device const float*       qi_source_in  [[buffer(14)]],
+    device const uchar*       active_blk [[buffer(15)]],
+    constant uint&            active_on  [[buffer(16)]],
+    uint3 tpt [[thread_position_in_threadgroup]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint3 ntg [[threadgroups_per_grid]])
+{
+    // Threadgroup memory, component-major.
+    // sQ: q of the tile, the threadgroup's cells with two more on every side:
+    //     cell (lx, ly, lz), lx = -2 .. IF_BX + 1 from the threadgroup's first
+    //     cell.
+    // sFx, sFy, sFe: the threadgroup's faces.  x face fx of row (y, z) lies
+    //     between the cells ox + fx - 1 and ox + fx (fx = 0: the
+    //     threadgroup's lower face); y and eta faces likewise.
+    threadgroup float sQ [5 * IF_NTILE];
+    threadgroup float sFx[5 * IF_NFX];
+    threadgroup float sFy[5 * IF_NFY];
+    threadgroup float sFe[5 * IF_NFE];
+    #define IF_TILE_Q(lx, ly, lz)  ((lx) + 2 + IF_TX * ((ly) + 2 + IF_TY * ((lz) + 2)))
+    #define IF_FACE_X(a, fx, y, z) sFx[(a) * IF_NFX + (fx) + (IF_BX + 1) * ((y) + IF_BY * (z))]
+    #define IF_FACE_Y(a, x, fy, z) sFy[(a) * IF_NFY + (x) + IF_BX * ((fy) + (IF_BY + 1) * (z))]
+    #define IF_FACE_E(a, x, y, fz) sFe[(a) * IF_NFE + (x) + IF_BX * ((y) + IF_BY * (fz))]
+
+    // All threads of a threadgroup return here or none does: the barriers
+    // below need every thread, so the threads of cells outside the grid go on
+    // to the last barrier.
+    if (gpu_block_inactive_half(active_blk, active_on, tgp, ntg)) return;
+    const int Nx     = params.Nx;
+    const int Ny     = params.Ny;
+    const int Neta   = params.Neta;
+    const int Ncells = params.Ncells;
+    const float tau  = params.tau;
+
+    const int tx = (int)tpt.x, ty = (int)tpt.y, tz = (int)tpt.z;
+    const int ox = (int)tgp.x * IF_BX;
+    const int oy = (int)tgp.y * IF_BY;
+    const int oz = (int)tgp.z * IF_BZ;
+    const int ix = ox + tx, iy = oy + ty, ieta = oz + tz;
+    const bool in_grid = (ix < Nx && iy < Ny && ieta < Neta);
+    const int tid = tx + IF_BX * (ty + IF_BY * tz);
+
+    // 0. q of the tile's cells, shared out over the threads.  A face reads
+    // four cells along one axis, so the cells outside the threadgroup along
+    // two axes are not needed.
+    for (int t = tid; t < IF_NTILE; t += IF_NTHREADS) {
+        const int lz  = t / (IF_TX * IF_TY) - 2;
+        const int rem = t % (IF_TX * IF_TY);
+        const int ly  = rem / IF_TX - 2;
+        const int lx  = rem % IF_TX - 2;
+        const int outside = ((lx < 0 || lx >= IF_BX) ? 1 : 0)
+                          + ((ly < 0 || ly >= IF_BY) ? 1 : 0)
+                          + ((lz < 0 || lz >= IF_BZ) ? 1 : 0);
+        if (outside > 1) continue;
+        const int g = clamped_cell(ox + lx, oy + ly, oz + lz, Nx, Ny, Neta);
+        for (int alpha = 0; alpha < 5; alpha++)
+            sQ[alpha * IF_NTILE + t] = tau * gpu_TJb0(alpha, g, Ncells,
+                                                      epsilon_curr, rhob_curr, u_curr,
+                                                      eos_P, eos_p);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float F[5];
+
+    // 1. the three upper faces of this thread's cell
+    if (in_grid) {
+        const int tC = IF_TILE_Q(tx, ty, tz);
+        const int c  = cell_idx(ix, iy, ieta, Nx, Ny);
+        gpu_kt_face(1, tC, 1, IF_NTILE, c,
+                    clamped_cell(ix + 1, iy, ieta, Nx, Ny, Neta),
+                    sQ, epsilon_curr, u_curr, eos_P, eos_dPde, params, eos_p, F);
+        for (int a = 0; a < 5; a++) IF_FACE_X(a, tx + 1, ty, tz) = F[a];
+        gpu_kt_face(2, tC, IF_TX, IF_NTILE, c,
+                    clamped_cell(ix, iy + 1, ieta, Nx, Ny, Neta),
+                    sQ, epsilon_curr, u_curr, eos_P, eos_dPde, params, eos_p, F);
+        for (int a = 0; a < 5; a++) IF_FACE_Y(a, tx, ty + 1, tz) = F[a];
+        gpu_kt_face(3, tC, IF_TX * IF_TY, IF_NTILE, c,
+                    clamped_cell(ix, iy, ieta + 1, Nx, Ny, Neta),
+                    sQ, epsilon_curr, u_curr, eos_P, eos_dPde, params, eos_p, F);
+        for (int a = 0; a < 5; a++) IF_FACE_E(a, tx, ty, tz + 1) = F[a];
+    }
+
+    // 2. the threadgroup's lower faces: IF_BY*IF_BZ in x, then IF_BX*IF_BZ in
+    // y, then IF_BX*IF_BY in eta, numbered in that order and shared out over
+    // the threads in thread order (96 faces for 128 threads)
+    const int nhx = IF_BY * IF_BZ, nhy = IF_BX * IF_BZ, nhe = IF_BX * IF_BY;
+    for (int h = tid; h < nhx + nhy + nhe; h += IF_NTHREADS) {
+        if (h < nhx) {
+            const int jy = h % IF_BY, je = h / IF_BY;
+            if (oy + jy >= Ny || oz + je >= Neta) continue;
+            gpu_kt_face(1, IF_TILE_Q(-1, jy, je), 1, IF_NTILE,
+                        clamped_cell(ox - 1, oy + jy, oz + je, Nx, Ny, Neta),
+                        clamped_cell(ox,     oy + jy, oz + je, Nx, Ny, Neta),
+                        sQ, epsilon_curr, u_curr, eos_P, eos_dPde, params, eos_p, F);
+            for (int a = 0; a < 5; a++) IF_FACE_X(a, 0, jy, je) = F[a];
+        } else if (h < nhx + nhy) {
+            const int jx = (h - nhx) % IF_BX, je = (h - nhx) / IF_BX;
+            if (ox + jx >= Nx || oz + je >= Neta) continue;
+            gpu_kt_face(2, IF_TILE_Q(jx, -1, je), IF_TX, IF_NTILE,
+                        clamped_cell(ox + jx, oy - 1, oz + je, Nx, Ny, Neta),
+                        clamped_cell(ox + jx, oy,     oz + je, Nx, Ny, Neta),
+                        sQ, epsilon_curr, u_curr, eos_P, eos_dPde, params, eos_p, F);
+            for (int a = 0; a < 5; a++) IF_FACE_Y(a, jx, 0, je) = F[a];
+        } else {
+            const int jx = (h - nhx - nhy) % IF_BX, jy = (h - nhx - nhy) / IF_BX;
+            if (ox + jx >= Nx || oy + jy >= Ny) continue;
+            gpu_kt_face(3, IF_TILE_Q(jx, jy, -1), IF_TX * IF_TY, IF_NTILE,
+                        clamped_cell(ox + jx, oy + jy, oz - 1, Nx, Ny, Neta),
+                        clamped_cell(ox + jx, oy + jy, oz,     Nx, Ny, Neta),
+                        sQ, epsilon_curr, u_curr, eos_P, eos_dPde, params, eos_p, F);
+            for (int a = 0; a < 5; a++) IF_FACE_E(a, jx, jy, 0) = F[a];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!in_grid) return;
+
+    // 3. the divergence of the fluxes (as gpu_make_delta_qi), then the cell's
+    // update (gpu_finalize_ideal)
+    const int c = cell_idx(ix, iy, ieta, Nx, Ny);
+
+    const float delta[4] = {0.f, params.delta_x, params.delta_y, params.delta_eta};
+    float rhs[5]     = {0.f, 0.f, 0.f, 0.f, 0.f};
+    float T_eta_m[4] = {0.f, 0.f, 0.f, 0.f};
+    float T_eta_p[4] = {0.f, 0.f, 0.f, 0.f};
+
+    for (int direction = 1; direction <= 3; direction++) {
+        const float dxd = delta[direction];
+        for (int alpha = 0; alpha < 5; alpha++) {
+            float Fimh, Fiph;
+            if (direction == 1) {
+                Fimh = IF_FACE_X(alpha, tx,     ty, tz);
+                Fiph = IF_FACE_X(alpha, tx + 1, ty, tz);
+            } else if (direction == 2) {
+                Fimh = IF_FACE_Y(alpha, tx, ty,     tz);
+                Fiph = IF_FACE_Y(alpha, tx, ty + 1, tz);
+            } else {
+                Fimh = IF_FACE_E(alpha, tx, ty, tz);
+                Fiph = IF_FACE_E(alpha, tx, ty, tz + 1);
+            }
+            // Longitudinal direction: save for geometric terms below
+            if (direction == 3 && (alpha == 0 || alpha == 3)) {
+                T_eta_m[alpha] = Fimh;
+                T_eta_p[alpha] = Fiph;
+            } else {
+                rhs[alpha] += (Fimh - Fiph) / dxd * params.delta_tau;
+            }
+        }
+    }
+
+    // Longitudinal geometric terms (boost-invariant or full 3+1)
+    const float cd = params.cosh_deta;
+    const float sd = params.sinh_deta;
+    rhs[0] += (  (T_eta_m[0] - T_eta_p[0]) * cd
+               - (T_eta_m[3] + T_eta_p[3]) * sd) * params.delta_tau;
+    rhs[3] += (  (T_eta_m[3] - T_eta_p[3]) * cd
+               - (T_eta_m[0] + T_eta_p[0]) * sd) * params.delta_tau;
+
+    float qi_in[5];
+    const int tC = IF_TILE_Q(tx, ty, tz);
+    for (int alpha = 0; alpha < 5; alpha++)
+        qi_in[alpha] = sQ[alpha * IF_NTILE + tC] + rhs[alpha];
+
+    gpu_finalize_cell(c, qi_in, dwmn_buf, epsilon_curr, u_curr,
+                      epsilon_prev, rhob_prev, u_prev,
+                      e_future, rhob_future, u_future,
+                      eos_P, eos_dPde, params, eos_p, qi_source_in);
+    #undef IF_TILE_Q
+    #undef IF_FACE_X
+    #undef IF_FACE_Y
+    #undef IF_FACE_E
+}
+
 // ── gpu_make_uwrhs ───────────────────────────────────────────────────────────
 //
 // Computes the Kurganov–Tadmor flux divergence of (u^a W^{mu nu}) used by
