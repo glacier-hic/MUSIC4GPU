@@ -48,6 +48,7 @@ __global__ void iso_compact(const int* __restrict__ counts,
 bool iso_check(cudaError_t err, const char* what) {
     if (err == cudaSuccess) return true;
     fprintf(stderr, "[MUSIC-GPU] IsosurfaceGPU %s: %s\n", what, cudaGetErrorString(err));
+    (void)cudaGetLastError();   // reported here: not the next launch's error
     return false;
 }
 

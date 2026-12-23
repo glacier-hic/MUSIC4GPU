@@ -353,7 +353,10 @@ size_t CUDAPipelines::state_floats(const GPUGrid& gpu) {
 
 void* CUDAPipelines::alloc_state(size_t floats) {
     void* p = nullptr;
-    if (cudaMalloc(&p, floats * sizeof(float)) != cudaSuccess) return nullptr;
+    if (cudaMalloc(&p, floats * sizeof(float)) != cudaSuccess) {
+        (void)cudaGetLastError();   // the caller handles it: not the next launch's error
+        return nullptr;
+    }
     return p;
 }
 
@@ -447,6 +450,7 @@ bool CUDAPipelines::gather_cells(GPUGrid& gpu, const void* kept,
             || cudaMalloc(&gather_out_dev_, out_bytes) != cudaSuccess
             || cudaMallocHost(&gather_cells_host_, cap * sizeof(int)) != cudaSuccess
             || cudaMallocHost(&gather_out_host_, out_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();   // the caller handles it: not the next launch's error
             return false;
         }
         gather_cap_ = cap;
@@ -509,6 +513,7 @@ bool CUDAPipelines::pack_evolution_ideal(GPUGrid& gpu, const GPUPackParams& pp,
             if (gpu.evo_pack_host) cudaFreeHost(gpu.evo_pack_host);
             gpu.evo_pack_out  = nullptr;
             gpu.evo_pack_host = nullptr;
+            (void)cudaGetLastError();   // the caller handles it: not the next launch's error
             return false;
         }
         gpu.evo_pack_floats = need;
@@ -789,6 +794,7 @@ bool CUDAPipelines::active_region_reset(GPUGrid& gpu) {
                 || cudaHostAlloc(&gpu.active_blk_host, nblk, cudaHostAllocDefault)
                        != cudaSuccess) {
             fprintf(stderr, "[MUSIC-GPU] active region: allocation failed\n");
+            (void)cudaGetLastError();   // reported here: not the next launch's error
             if (gpu.active_blk)     cudaFree(gpu.active_blk);
             if (gpu.active_blk_new) cudaFree(gpu.active_blk_new);
             gpu.active_blk = gpu.active_blk_new = gpu.active_blk_host = nullptr;
