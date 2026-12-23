@@ -54,6 +54,11 @@ public:
     // of floats in which its result differs (synchronizes; -1: not available).
     bool viscous_check_keep(GPUGrid& gpu);
     long long viscous_check_compare(GPUGrid& gpu);
+    // dispatch_delta_qi (symmetric fallback) and dispatch_finalize_ideal as
+    // one kernel that computes every face's flux once (kt_face_flux 1); after
+    // dispatch_w_source.
+    static bool has_ideal_faces() { return true; }
+    void dispatch_ideal_faces(GPUGrid& gpu, const MUSICGridParams& params);
 
     // Block until all pending GPU work on the compute stream is done.
     void wait();

@@ -76,6 +76,29 @@ __global__ void gpu_finalize_ideal(
     const float* __restrict__ qi_source_in,
     const unsigned char* __restrict__ active_blk);
 
+// The KT fluxes once per face and the cell's update in one kernel
+// (kt_face_flux 1): replaces gpu_make_delta_qi_sym and gpu_finalize_ideal.
+// Blocks of bx x by x bz cells; dynamic shared memory
+// 5 * ((bx+4)*(by+4)*(bz+4) + (bx+1)*by*bz + bx*(by+1)*bz + bx*by*(bz+1))
+// floats.
+__global__ void gpu_ideal_faces(
+    const float* __restrict__ epsilon_curr,
+    const float* __restrict__ rhob_curr,
+    const float* __restrict__ u_curr,
+    const float* __restrict__ dwmn_buf,
+    const float* __restrict__ epsilon_prev,
+    const float* __restrict__ rhob_prev,
+    const float* __restrict__ u_prev,
+    float* __restrict__ e_future,
+    float* __restrict__ rhob_future,
+    float* __restrict__ u_future,
+    const float* __restrict__ eos_P,
+    const float* __restrict__ eos_dPde,
+    MUSICGridParams params,
+    GPUEosParams eos_p,
+    const float* __restrict__ qi_source_in,
+    const unsigned char* __restrict__ active_blk);
+
 __global__ void gpu_make_uwrhs(
     const float* __restrict__ Wmunu_curr,
     const float* __restrict__ u_curr,

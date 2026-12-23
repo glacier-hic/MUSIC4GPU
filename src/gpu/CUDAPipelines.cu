@@ -594,6 +594,33 @@ void CUDAPipelines::dispatch_finalize_ideal(GPUGrid& gpu, const MUSICGridParams&
     check_launch("gpu_finalize_ideal");
 }
 
+// ── dispatch_ideal_faces ─────────────────────────────────────────────────────
+
+void CUDAPipelines::dispatch_ideal_faces(GPUGrid& gpu, const MUSICGridParams& params) {
+    if (!ready_) return;
+    auto stream = static_cast<cudaStream_t>(compute_stream_);
+    // the tile of gpu_make_w_source_tiled, which is also the active region's
+    // block: the faces of a block's cells are shared in shared memory
+    int bx, by, bz, gx, gy, gz;
+    active_block_dims(gpu, bx, by, bz, gx, gy, gz);
+    dim3 block((unsigned)bx, (unsigned)by, (unsigned)bz);
+    dim3 grid((unsigned)gx, (unsigned)gy, (unsigned)gz);
+    // q of the block's cells and two more on every side, and the block's faces
+    const size_t tile  = (size_t)(bx + 4) * (by + 4) * (bz + 4);
+    const size_t faces = (size_t)(bx + 1) * by * bz + (size_t)bx * (by + 1) * bz
+                       + (size_t)bx * by * (bz + 1);
+    const size_t shmem = 5 * (tile + faces) * sizeof(float);
+    gpu_ideal_faces<<<grid, block, shmem, stream>>>(
+        gpu.snap_curr.epsilon, gpu.snap_curr.rhob, gpu.snap_curr.u,
+        gpu.dwmn,
+        gpu.snap_prev.epsilon, gpu.snap_prev.rhob, gpu.snap_prev.u,
+        gpu.snap_future.epsilon, gpu.snap_future.rhob, gpu.snap_future.u,
+        gpu.eos_P, gpu.eos_dPde,
+        params, gpu.eos_params, gpu.qi_source_buf,
+        (gpu.active_on && gpu.active_blk) ? gpu.active_blk : nullptr);
+    check_launch("gpu_ideal_faces");
+}
+
 // ── dispatch_uwrhs ───────────────────────────────────────────────────────────
 
 void CUDAPipelines::dispatch_uwrhs(GPUGrid& gpu, const MUSICGridParams& params) {

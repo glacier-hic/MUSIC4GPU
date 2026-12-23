@@ -221,6 +221,7 @@ std::string Evolve::checkpoint_key(Fields &arena) const {
     KEY(active_region_eps); KEY(active_region_halo); KEY(active_region_dtau);
     // only when on: keys of runs without it stay as they were
     if (DATA.string_source_gpu != 0) KEY(string_source_gpu);
+    if (DATA.kt_face_flux != 0) KEY(kt_face_flux);
     KEY(whichEOS); KEY(facTau); KEY(fac_x); KEY(fac_y); KEY(fac_eta);
     KEY(turn_on_rhob); KEY(turn_on_QS); KEY(viscosity_flag);
     KEY(turn_on_shear); KEY(turn_on_bulk); KEY(turn_on_diff);

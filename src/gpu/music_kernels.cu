@@ -1003,9 +1003,14 @@ __global__ void gpu_make_delta_qi_sym(
 }
 
 // ── gpu_finalize_ideal ────────────────────────────────────────────────────────
+//
+// The cell's work is gpu_finalize_cell: from q = tau T^{tau alpha} after the
+// ideal fluxes (qi_in: what gpu_make_delta_qi stores in qi_out) to the new
+// e, rhob and u.  Shared with gpu_ideal_faces, which computes qi_in itself.
 
-__global__ void gpu_finalize_ideal(
-    const float* __restrict__ qi_buf,
+DFI void gpu_finalize_cell(
+    int c,
+    const float qi_in[5],
     const float* __restrict__ dwmn_buf,
     const float* __restrict__ epsilon_curr,
     const float* __restrict__ u_curr,
@@ -1017,21 +1022,11 @@ __global__ void gpu_finalize_ideal(
     float* __restrict__ u_future,
     const float* __restrict__ eos_P,
     const float* __restrict__ eos_dPde,
-    MUSICGridParams params,
-    GPUEosParams eos_p,
-    const float* __restrict__ qi_source_in,
-    const unsigned char* __restrict__ active_blk)
+    const MUSICGridParams& params,
+    const GPUEosParams& eos_p,
+    const float* __restrict__ qi_source_in)
 {
-    if (gpu_block_inactive(active_blk)) return;
-    int ix   = blockIdx.x * blockDim.x + threadIdx.x;
-    int iy   = blockIdx.y * blockDim.y + threadIdx.y;
-    int ieta = blockIdx.z * blockDim.z + threadIdx.z;
-    if (ix >= params.Nx || iy >= params.Ny || ieta >= params.Neta) return;
-
-    const int Nx     = params.Nx;
-    const int Ny     = params.Ny;
     const int Ncells = params.Ncells;
-    const int c      = cell_idx(ix, iy, ieta, Nx, Ny);
 
     const int   rkf      = params.rk_flag;
     const float dt       = params.delta_tau;
@@ -1048,7 +1043,7 @@ __global__ void gpu_finalize_ideal(
 
     float qi[5];
     for (int a = 0; a < 5; a++) {
-        float qv = qi_buf  [a * Ncells + c]
+        float qv = qi_in[a]
                  - dwmn_buf[a * Ncells + c] * dt;
 
         if (has_src) {
@@ -1080,6 +1075,307 @@ __global__ void gpu_finalize_ideal(
     rhob_future[c] = r.rhob;
     for (int m = 0; m < 4; m++)
         u_future[m * Ncells + c] = r.u[m];
+}
+
+__global__ void gpu_finalize_ideal(
+    const float* __restrict__ qi_buf,
+    const float* __restrict__ dwmn_buf,
+    const float* __restrict__ epsilon_curr,
+    const float* __restrict__ u_curr,
+    const float* __restrict__ epsilon_prev,
+    const float* __restrict__ rhob_prev,
+    const float* __restrict__ u_prev,
+    float* __restrict__ e_future,
+    float* __restrict__ rhob_future,
+    float* __restrict__ u_future,
+    const float* __restrict__ eos_P,
+    const float* __restrict__ eos_dPde,
+    MUSICGridParams params,
+    GPUEosParams eos_p,
+    const float* __restrict__ qi_source_in,
+    const unsigned char* __restrict__ active_blk)
+{
+    if (gpu_block_inactive(active_blk)) return;
+    int ix   = blockIdx.x * blockDim.x + threadIdx.x;
+    int iy   = blockIdx.y * blockDim.y + threadIdx.y;
+    int ieta = blockIdx.z * blockDim.z + threadIdx.z;
+    if (ix >= params.Nx || iy >= params.Ny || ieta >= params.Neta) return;
+
+    const int Ncells = params.Ncells;
+    const int c      = cell_idx(ix, iy, ieta, params.Nx, params.Ny);
+
+    float qi_in[5];
+    for (int a = 0; a < 5; a++) qi_in[a] = qi_buf[a * Ncells + c];
+    gpu_finalize_cell(c, qi_in, dwmn_buf, epsilon_curr, u_curr,
+                      epsilon_prev, rhob_prev, u_prev,
+                      e_future, rhob_future, u_future,
+                      eos_P, eos_dPde, params, eos_p, qi_source_in);
+}
+
+// ── KT fluxes once per face (kt_face_flux 1) ─────────────────────────────────
+//
+// gpu_make_delta_qi computes the flux through every face twice, once in each
+// of the two cells that share it: per cell 12 reconstructions (each a
+// Newton-Brent solve), 12 maximum speeds, and q = tau T^{tau alpha} of 13
+// cells.  With the symmetric fallback (symmetric_flux_fallback 1) the two
+// cells compute the same flux, so each face needs to be done once.
+// gpu_ideal_faces does that per block of bx x by x bz cells, in shared memory:
+//   0. q of the block's cells and of the two cells beyond it along each axis
+//      (a face needs four cells in a row), once per cell;
+//   1. every cell's thread computes the cell's three upper faces (x, y, eta);
+//   2. the block's lower faces, which are upper faces of cells of the blocks
+//      below it, are computed again here, one each by the block's first
+//      threads (128 faces for 256 cells, by whole warps);
+//   3. every thread takes the divergence of its cell's six faces and goes on
+//      as gpu_finalize_ideal (source terms, reconstruction of e and u).
+// 3.5 faces and q of 3 cells per cell instead of 6 and 13, and neither qi_out
+// nor a flux buffer in between.  The fluxes are the ones
+// gpu_make_delta_qi_sym computes, but the compiler rounds the two kernels'
+// arithmetic differently (FMA contraction), so the results agree to float
+// rounding, not bit for bit; and the flux out of a cell is here exactly the
+// flux into its neighbour.
+//
+// gpu_kt_face: the flux through the face between cell L and its neighbour
+// L + 1 in `direction` (1, 2, 3 = x, y, eta), from q of the cells L - 1 ...
+// L + 2 in the tile sQ (tL: L's index there, stride: the step along
+// `direction`).  cL and cR are L's and L + 1's cells of the grid, for the
+// state a failed reconstruction falls back to.  At the grid's edges the tile
+// holds the clamped cells, as clamped_cell gives them, which is what
+// gpu_make_delta_qi computes there (L itself can lie one cell below the grid).
+DFI void gpu_kt_face(
+    int direction, int tL, int stride, int ntile, int cL, int cR,
+    const float* sQ,
+    const float* __restrict__ epsilon_curr,
+    const float* __restrict__ u_curr,
+    const float* __restrict__ eos_P,
+    const float* __restrict__ eos_dPde,
+    const MUSICGridParams& params,
+    const GPUEosParams& eos_p,
+    float F[5])
+{
+    const int Ncells  = params.Ncells;
+    const float tau   = params.tau;
+    const float theta = params.minmod_theta;
+
+    // the states left and right of the face: cell L's and cell L + 1's
+    // values, extrapolated to it with their minmod slopes
+    float qL[5], qR[5];
+    for (int alpha = 0; alpha < 5; alpha++) {
+        const float* q = sQ + alpha * ntile + tL;
+        const float gm1 = q[-stride], g0 = q[0], g1 = q[stride], g2 = q[2 * stride];
+        qL[alpha] = g0 + 0.5f * gpu_minmod_dx(g1, g0, gm1, theta);
+        qR[alpha] = g1 - 0.5f * gpu_minmod_dx(g2, g1, g0,  theta);
+    }
+
+    // a state that cannot be reconstructed falls back to the cell on its side
+    // of the face (the symmetric fallback)
+    float u_0[4], u_1[4];
+    for (int m = 0; m < 4; m++) {
+        u_0[m] = u_curr[m * Ncells + cL];
+        u_1[m] = u_curr[m * Ncells + cR];
+    }
+    ReconstResult rL = gpu_reconst(tau, qL, u_0, epsilon_curr[cL],
+                                   eos_P, eos_dPde, eos_p);
+    ReconstResult rR = gpu_reconst(tau, qR, u_1, epsilon_curr[cR],
+                                   eos_P, eos_dPde, eos_p);
+
+    const float aL = gpu_max_speed(tau, direction, rL, eos_P, eos_dPde, eos_p);
+    const float aR = gpu_max_speed(tau, direction, rR, eos_P, eos_dPde, eos_p);
+    const float a  = fmaxf(aL, aR);
+
+    const float tf = (direction == 3) ? 1.f : tau;
+    for (int alpha = 0; alpha < 5; alpha++) {
+        float FL = gpu_get_TJb_reconst(rL, alpha, direction, tf, eos_P, eos_p);
+        float FR = gpu_get_TJb_reconst(rR, alpha, direction, tf, eos_P, eos_p);
+        F[alpha] = 0.5f * ((FL + FR) - a * (qR[alpha] - qL[alpha]));
+    }
+}
+
+// Launch with blocks of bx x by x bz cells (8 x 8 x 4; bz the grid's Neta
+// below 4) and 5 * ((bx+4)*(by+4)*(bz+4) + (bx+1)*by*bz + bx*(by+1)*bz
+// + bx*by*(bz+1)) floats of dynamic shared memory (41 KB).  Replaces
+// gpu_make_delta_qi_sym and gpu_finalize_ideal; after gpu_make_w_source (it
+// reads dwmn_buf).
+__global__ void gpu_ideal_faces(
+    const float* __restrict__ epsilon_curr,
+    const float* __restrict__ rhob_curr,
+    const float* __restrict__ u_curr,
+    const float* __restrict__ dwmn_buf,
+    const float* __restrict__ epsilon_prev,
+    const float* __restrict__ rhob_prev,
+    const float* __restrict__ u_prev,
+    float* __restrict__ e_future,
+    float* __restrict__ rhob_future,
+    float* __restrict__ u_future,
+    const float* __restrict__ eos_P,
+    const float* __restrict__ eos_dPde,
+    MUSICGridParams params,
+    GPUEosParams eos_p,
+    const float* __restrict__ qi_source_in,
+    const unsigned char* __restrict__ active_blk)
+{
+    if (gpu_block_inactive(active_blk)) return;
+    const int Nx     = params.Nx;
+    const int Ny     = params.Ny;
+    const int Neta   = params.Neta;
+    const int Ncells = params.Ncells;
+    const float tau  = params.tau;
+
+    const int bx = blockDim.x, by = blockDim.y, bz = blockDim.z;
+    const int tx = threadIdx.x, ty = threadIdx.y, tz = threadIdx.z;
+    const int ox = blockIdx.x * bx, oy = blockIdx.y * by, oz = blockIdx.z * bz;
+    const int ix = ox + tx, iy = oy + ty, ieta = oz + tz;
+    const bool in_grid = (ix < Nx && iy < Ny && ieta < Neta);
+    const int tid      = tx + bx * (ty + by * tz);
+    const int nthreads = bx * by * bz;
+
+    // Shared memory, component-major.
+    // sQ: q of the tile, the block's cells with two more on every side:
+    //     cell (lx, ly, lz), lx = -2 .. bx + 1 from the block's first cell.
+    // sFx, sFy, sFe: the block's faces.  x face fx of row (y, z) lies between
+    //     the cells ox + fx - 1 and ox + fx (fx = 0: the block's lower face);
+    //     y and eta faces likewise.
+    extern __shared__ float smem[];
+    const int TX = bx + 4, TY = by + 4, TZ = bz + 4;
+    const int ntile = TX * TY * TZ;
+    const int nfx = (bx + 1) * by * bz;
+    const int nfy = bx * (by + 1) * bz;
+    const int nfe = bx * by * (bz + 1);
+    float* sQ  = smem;
+    float* sFx = sQ  + 5 * ntile;
+    float* sFy = sFx + 5 * nfx;
+    float* sFe = sFy + 5 * nfy;
+    #define TILE_Q(lx, ly, lz)  ((lx) + 2 + TX * ((ly) + 2 + TY * ((lz) + 2)))
+    #define FACE_X(a, fx, y, z) sFx[(a) * nfx + (fx) + (bx + 1) * ((y) + by * (z))]
+    #define FACE_Y(a, x, fy, z) sFy[(a) * nfy + (x) + bx * ((fy) + (by + 1) * (z))]
+    #define FACE_E(a, x, y, fz) sFe[(a) * nfe + (x) + bx * ((y) + by * (fz))]
+
+    // 0. q of the tile's cells, shared out over the threads.  A face reads
+    // four cells along one axis, so the cells outside the block along two axes
+    // are not needed.
+    for (int t = tid; t < ntile; t += nthreads) {
+        const int lz  = t / (TX * TY) - 2;
+        const int rem = t % (TX * TY);
+        const int ly  = rem / TX - 2;
+        const int lx  = rem % TX - 2;
+        const int outside = ((lx < 0 || lx >= bx) ? 1 : 0)
+                          + ((ly < 0 || ly >= by) ? 1 : 0)
+                          + ((lz < 0 || lz >= bz) ? 1 : 0);
+        if (outside > 1) continue;
+        const int g = clamped_cell(ox + lx, oy + ly, oz + lz, Nx, Ny, Neta);
+        for (int alpha = 0; alpha < 5; alpha++)
+            sQ[alpha * ntile + t] = tau * gpu_TJb0(alpha, g, Ncells,
+                                                   epsilon_curr, rhob_curr, u_curr,
+                                                   eos_P, eos_p);
+    }
+    __syncthreads();
+
+    float F[5];
+
+    // 1. the three upper faces of this thread's cell
+    if (in_grid) {
+        const int tC = TILE_Q(tx, ty, tz);
+        const int c  = cell_idx(ix, iy, ieta, Nx, Ny);
+        gpu_kt_face(1, tC, 1, ntile, c,
+                    clamped_cell(ix + 1, iy, ieta, Nx, Ny, Neta),
+                    sQ, epsilon_curr, u_curr, eos_P, eos_dPde, params, eos_p, F);
+        for (int a = 0; a < 5; a++) FACE_X(a, tx + 1, ty, tz) = F[a];
+        gpu_kt_face(2, tC, TX, ntile, c,
+                    clamped_cell(ix, iy + 1, ieta, Nx, Ny, Neta),
+                    sQ, epsilon_curr, u_curr, eos_P, eos_dPde, params, eos_p, F);
+        for (int a = 0; a < 5; a++) FACE_Y(a, tx, ty + 1, tz) = F[a];
+        gpu_kt_face(3, tC, TX * TY, ntile, c,
+                    clamped_cell(ix, iy, ieta + 1, Nx, Ny, Neta),
+                    sQ, epsilon_curr, u_curr, eos_P, eos_dPde, params, eos_p, F);
+        for (int a = 0; a < 5; a++) FACE_E(a, tx, ty, tz + 1) = F[a];
+    }
+
+    // 2. the block's lower faces: by*bz in x, then bx*bz in y, then bx*by in
+    // eta, numbered in that order and shared out over the threads in thread
+    // order (so that whole warps have one or none)
+    const int nhx = by * bz, nhy = bx * bz, nhe = bx * by;
+    for (int h = tid; h < nhx + nhy + nhe; h += nthreads) {
+        if (h < nhx) {
+            const int jy = h % by, je = h / by;
+            if (oy + jy >= Ny || oz + je >= Neta) continue;
+            gpu_kt_face(1, TILE_Q(-1, jy, je), 1, ntile,
+                        clamped_cell(ox - 1, oy + jy, oz + je, Nx, Ny, Neta),
+                        clamped_cell(ox,     oy + jy, oz + je, Nx, Ny, Neta),
+                        sQ, epsilon_curr, u_curr, eos_P, eos_dPde, params, eos_p, F);
+            for (int a = 0; a < 5; a++) FACE_X(a, 0, jy, je) = F[a];
+        } else if (h < nhx + nhy) {
+            const int jx = (h - nhx) % bx, je = (h - nhx) / bx;
+            if (ox + jx >= Nx || oz + je >= Neta) continue;
+            gpu_kt_face(2, TILE_Q(jx, -1, je), TX, ntile,
+                        clamped_cell(ox + jx, oy - 1, oz + je, Nx, Ny, Neta),
+                        clamped_cell(ox + jx, oy,     oz + je, Nx, Ny, Neta),
+                        sQ, epsilon_curr, u_curr, eos_P, eos_dPde, params, eos_p, F);
+            for (int a = 0; a < 5; a++) FACE_Y(a, jx, 0, je) = F[a];
+        } else {
+            const int jx = (h - nhx - nhy) % bx, jy = (h - nhx - nhy) / bx;
+            if (ox + jx >= Nx || oy + jy >= Ny) continue;
+            gpu_kt_face(3, TILE_Q(jx, jy, -1), TX * TY, ntile,
+                        clamped_cell(ox + jx, oy + jy, oz - 1, Nx, Ny, Neta),
+                        clamped_cell(ox + jx, oy + jy, oz,     Nx, Ny, Neta),
+                        sQ, epsilon_curr, u_curr, eos_P, eos_dPde, params, eos_p, F);
+            for (int a = 0; a < 5; a++) FACE_E(a, jx, jy, 0) = F[a];
+        }
+    }
+    __syncthreads();
+    if (!in_grid) return;
+
+    // 3. the divergence of the fluxes (as gpu_make_delta_qi), then the cell's
+    // update (gpu_finalize_ideal)
+    const int c = cell_idx(ix, iy, ieta, Nx, Ny);
+
+    const float delta[4] = {0.f, params.delta_x, params.delta_y, params.delta_eta};
+    float rhs[5]     = {0.f, 0.f, 0.f, 0.f, 0.f};
+    float T_eta_m[4] = {0.f, 0.f, 0.f, 0.f};
+    float T_eta_p[4] = {0.f, 0.f, 0.f, 0.f};
+
+    for (int direction = 1; direction <= 3; direction++) {
+        const float dxd = delta[direction];
+        for (int alpha = 0; alpha < 5; alpha++) {
+            float Fimh, Fiph;
+            if (direction == 1) {
+                Fimh = FACE_X(alpha, tx,     ty, tz);
+                Fiph = FACE_X(alpha, tx + 1, ty, tz);
+            } else if (direction == 2) {
+                Fimh = FACE_Y(alpha, tx, ty,     tz);
+                Fiph = FACE_Y(alpha, tx, ty + 1, tz);
+            } else {
+                Fimh = FACE_E(alpha, tx, ty, tz);
+                Fiph = FACE_E(alpha, tx, ty, tz + 1);
+            }
+            if (direction == 3 && (alpha == 0 || alpha == 3)) {
+                T_eta_m[alpha] = Fimh;
+                T_eta_p[alpha] = Fiph;
+            } else {
+                rhs[alpha] += (Fimh - Fiph) / dxd * params.delta_tau;
+            }
+        }
+    }
+
+    const float cd = params.cosh_deta;
+    const float sd = params.sinh_deta;
+    rhs[0] += (  (T_eta_m[0] - T_eta_p[0]) * cd
+               - (T_eta_m[3] + T_eta_p[3]) * sd) * params.delta_tau;
+    rhs[3] += (  (T_eta_m[3] - T_eta_p[3]) * cd
+               - (T_eta_m[0] + T_eta_p[0]) * sd) * params.delta_tau;
+
+    float qi_in[5];
+    const int tC = TILE_Q(tx, ty, tz);
+    for (int alpha = 0; alpha < 5; alpha++)
+        qi_in[alpha] = sQ[alpha * ntile + tC] + rhs[alpha];
+
+    gpu_finalize_cell(c, qi_in, dwmn_buf, epsilon_curr, u_curr,
+                      epsilon_prev, rhob_prev, u_prev,
+                      e_future, rhob_future, u_future,
+                      eos_P, eos_dPde, params, eos_p, qi_source_in);
+    #undef TILE_Q
+    #undef FACE_X
+    #undef FACE_Y
+    #undef FACE_E
 }
 
 // ── gpu_make_uwrhs ───────────────────────────────────────────────────────────
