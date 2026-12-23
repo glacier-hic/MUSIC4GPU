@@ -432,6 +432,52 @@ void Advance::active_region_report() {
     active_frac_max_ = 0.;
 }
 
+// The fused viscous kernel (try_gpu_advance): MUSIC_VISCOUS_FUSED, and what
+// the test of this build has found so far.  One state per process: the
+// instances of a job (background and jet leg) run the same build.
+enum { VISCOUS_FOUR = 0, VISCOUS_FUSED = 1, VISCOUS_CHECK = 2, VISCOUS_AUTO = 3 };
+static const long VISCOUS_SELFTEST_SUBSTEPS = 32;
+static const long VISCOUS_SPOT_CHECK = 512;
+struct ViscousFusedState {
+    int  mode     = VISCOUS_AUTO;
+    long substeps = 0;      // GPU substeps of this process
+    bool failed   = false;  // the two paths differed (VISCOUS_AUTO): four kernels
+};
+static int viscous_fused_mode_from_env() {
+    if (!GPUPipelines::has_viscous_fused()) return VISCOUS_FOUR;
+    const char* v = std::getenv("MUSIC_VISCOUS_FUSED");
+    if (v && std::strcmp(v, "0") == 0)     return VISCOUS_FOUR;
+    if (v && std::strcmp(v, "1") == 0)     return VISCOUS_FUSED;
+    if (v && std::strcmp(v, "check") == 0) return VISCOUS_CHECK;
+    return VISCOUS_AUTO;
+}
+static ViscousFusedState& viscous_fused_state() {
+    static ViscousFusedState state;
+    static bool init = false;
+    if (!init) {
+        state.mode = viscous_fused_mode_from_env();
+        init = true;
+    }
+    return state;
+}
+
+void Advance::viscous_check_report() {
+    if (viscous_check_substeps_ > 0) {
+        music_message << "[MUSIC-VISCOUS-CHECK] " << viscous_check_substeps_
+                      << " substeps: the fused viscous kernel against the four "
+                      << "kernels, " << viscous_check_diff_ << " floats differ";
+        if (viscous_check_failed_ > 0) {
+            music_message << " (" << viscous_check_failed_
+                          << " substeps could not be compared)";
+        }
+        music_message.flush(viscous_check_diff_ == 0 && viscous_check_failed_ == 0
+                            ? "info" : "warning");
+    }
+    viscous_check_substeps_ = 0;
+    viscous_check_failed_   = 0;
+    viscous_check_diff_     = 0;
+}
+
 void Advance::reduce_max_gpu(double& eps_max, double& rhob_max) {
     if (!gpu_owns_state_ || !gpu_ready_) { eps_max = rhob_max = 0.0; return; }
     GPUPipelines::instance().reduce_max(gpu_grid_, eps_max, rhob_max);
@@ -1126,17 +1172,84 @@ bool Advance::try_gpu_advance(double tau, Fields &arenaFieldsPrev,
         p.has_rhob_source  = 0;
     }
 
+    // The viscous update as one kernel (gpu_viscous_fused) instead of
+    // gpu_make_du, gpu_make_uwrhs, gpu_make_uprhs and
+    // gpu_first_rk_step_w_full, without the five buffers between them.  The
+    // result is the four kernels' bit for bit, but that is a property of the
+    // build (the compiler's FMA contractions, music_kernels.cu), so by default
+    // the build is tested as it runs: in a process's first
+    // VISCOUS_SELFTEST_SUBSTEPS substeps and in every
+    // VISCOUS_SPOT_CHECK-th after them both paths run and their results are
+    // compared.  The state is the four kernels' in those substeps, so a build
+    // in which the two differ falls back to the four kernels with the results
+    // it always had (a warning says so).
+    //   MUSIC_VISCOUS_FUSED=0      the four kernels
+    //   MUSIC_VISCOUS_FUSED=1      the fused kernel, without the test
+    //   MUSIC_VISCOUS_FUSED=check  both in every substep: "[MUSIC-VISCOUS-CHECK]
+    //       ... N floats differ" per run (0 expected); costs both paths and a copy
+    ViscousFusedState& vs = viscous_fused_state();
+    bool viscous_compare = false, viscous_fused = false;
+    if (vs.mode == VISCOUS_CHECK) {
+        viscous_compare = true;
+    } else if (vs.mode == VISCOUS_FUSED) {
+        viscous_fused = true;
+    } else if (vs.mode == VISCOUS_AUTO && !vs.failed) {
+        viscous_compare = (vs.substeps < VISCOUS_SELFTEST_SUBSTEPS
+                           || vs.substeps % VISCOUS_SPOT_CHECK == 0);
+        viscous_fused = !viscous_compare;
+    }
+    const bool four_kernels = !viscous_fused;
+
     auto& mp = GPUPipelines::instance();
     mp.begin_batch();
-      mp.dispatch_make_du(gpu_grid_, p);
-      mp.dispatch_uwrhs  (gpu_grid_, p);
+      if (four_kernels) {
+          mp.dispatch_make_du(gpu_grid_, p);
+          mp.dispatch_uwrhs  (gpu_grid_, p);
+      }
       mp.dispatch_w_source(gpu_grid_, p);
-      if (p.turn_on_bulk == 1) mp.dispatch_uprhs(gpu_grid_, p);
+      if (four_kernels && p.turn_on_bulk == 1) mp.dispatch_uprhs(gpu_grid_, p);
       gpu_grid_.sym_fallback = (DATA.symmetric_flux_fallback == 1);
       gpu_grid_.quest_revert_cpu = (DATA.quest_revert_as_cpu == 1);
       mp.dispatch_delta_qi(gpu_grid_, p);
       mp.dispatch_finalize_ideal(gpu_grid_, p);
-      mp.dispatch_first_rk_step_w_full(gpu_grid_, p);
+      if (viscous_compare) {
+          // the fused kernel's W^{mu nu} and Pi aside, then the four kernels'
+          // over them (the state that is kept), then the comparison.  A
+          // non-finite W or Pi is counted by both passes in such a substep.
+          mp.dispatch_viscous_fused(gpu_grid_, p);
+          const bool kept = mp.viscous_check_keep(gpu_grid_);
+          mp.dispatch_first_rk_step_w_full(gpu_grid_, p);
+          const long long nd = kept ? mp.viscous_check_compare(gpu_grid_) : -1;
+          if (vs.mode == VISCOUS_CHECK) {
+              viscous_check_substeps_++;
+              if (nd < 0) viscous_check_failed_++;
+              else        viscous_check_diff_ += nd;
+          } else if (nd != 0) {
+              vs.failed = true;
+              music_message << "[MUSIC-GPU] the fused viscous kernel ";
+              if (nd < 0) music_message << "could not be compared with the four kernels";
+              else music_message << "differs from the four kernels in this build ("
+                                 << nd << " floats in substep " << vs.substeps << ")";
+              music_message << ": the four kernels are used.";
+              if (vs.substeps >= VISCOUS_SELFTEST_SUBSTEPS) {
+                  music_message << " The substeps of this process since the last "
+                                << "comparison used the fused kernel.";
+              }
+              music_message << " MUSIC_VISCOUS_FUSED=check compares every substep,"
+                            << " =1 forces the fused kernel, =0 the four.";
+              music_message.flush("warning");
+          } else if (vs.substeps + 1 == VISCOUS_SELFTEST_SUBSTEPS) {
+              music_message << "[MUSIC-GPU] viscous update: the fused kernel "
+                            << "(the four kernels' result bit for bit in the first "
+                            << VISCOUS_SELFTEST_SUBSTEPS << " substeps)";
+              music_message.flush("info");
+          }
+      } else if (viscous_fused) {
+          mp.dispatch_viscous_fused(gpu_grid_, p);
+      } else {
+          mp.dispatch_first_rk_step_w_full(gpu_grid_, p);
+      }
+      vs.substeps++;
     mp.end_batch();
     mp.wait();
 

@@ -155,6 +155,70 @@ __global__ void gpu_first_rk_step_w_full_cpu(
     const float* __restrict__ rhob_future,
     const unsigned char* __restrict__ active_blk);
 
+// gpu_make_du, gpu_make_uwrhs, gpu_make_uprhs and gpu_first_rk_step_w_full in
+// one kernel, with no buffer in between (music_kernels.cu); the result is the
+// four kernels' bit for bit.  After gpu_finalize_ideal.  Wmunu_curr_w,
+// pi_b_curr_w, u_curr_w and u_prev_w are Wmunu_curr, pi_b_curr, u_curr and
+// u_prev again: the update part reads them through its own pointers.
+__global__ void gpu_viscous_fused(
+    const float* __restrict__ Wmunu_curr,
+    const float* __restrict__ pi_b_curr,
+    const float* __restrict__ u_curr,
+    const float* __restrict__ Wmunu_curr_w,
+    const float* __restrict__ pi_b_curr_w,
+    const float* __restrict__ u_curr_w,
+    const float* __restrict__ u_prev_w,
+    const float* __restrict__ Wmunu_prev,
+    const float* __restrict__ pi_b_prev,
+    const float* __restrict__ u_prev,
+    const float* __restrict__ epsilon_curr,
+    const float* __restrict__ epsilon_prev,
+    const float* __restrict__ u_future,
+    float* __restrict__ Wmunu_future,
+    float* __restrict__ pi_b_future,
+    const float* __restrict__ eos_P,
+    const float* __restrict__ eos_s,
+    const float* __restrict__ eos_T,
+    const float* __restrict__ eos_dPde,
+    MUSICGridParams params,
+    GPUEosParams eos_p,
+    const float* __restrict__ epsilon_future,
+    const float* __restrict__ rhob_future,
+    const unsigned char* __restrict__ active_blk);
+
+// the same with the CPU's shear regulator (quest_revert_as_cpu 1)
+__global__ void gpu_viscous_fused_cpu(
+    const float* __restrict__ Wmunu_curr,
+    const float* __restrict__ pi_b_curr,
+    const float* __restrict__ u_curr,
+    const float* __restrict__ Wmunu_curr_w,
+    const float* __restrict__ pi_b_curr_w,
+    const float* __restrict__ u_curr_w,
+    const float* __restrict__ u_prev_w,
+    const float* __restrict__ Wmunu_prev,
+    const float* __restrict__ pi_b_prev,
+    const float* __restrict__ u_prev,
+    const float* __restrict__ epsilon_curr,
+    const float* __restrict__ epsilon_prev,
+    const float* __restrict__ u_future,
+    float* __restrict__ Wmunu_future,
+    float* __restrict__ pi_b_future,
+    const float* __restrict__ eos_P,
+    const float* __restrict__ eos_s,
+    const float* __restrict__ eos_T,
+    const float* __restrict__ eos_dPde,
+    MUSICGridParams params,
+    GPUEosParams eos_p,
+    const float* __restrict__ epsilon_future,
+    const float* __restrict__ rhob_future,
+    const unsigned char* __restrict__ active_blk);
+
+// Adds the number of elements of a[0..n) and b[0..n) with different bits to
+// *count (MUSIC_VISCOUS_FUSED=check).
+__global__ void gpu_count_bit_diff(const float* __restrict__ a,
+                                   const float* __restrict__ b,
+                                   long long n, unsigned int* count);
+
 // Block-parallel max-reduction over epsilon and rhob in snap_curr.
 // Each block reduces blockDim.x cells via shared memory; blocks collaborate
 // via atomicMax (IEEE-754 trick for non-negative floats).

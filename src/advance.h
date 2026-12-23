@@ -94,6 +94,12 @@ class Advance {
     double      active_frac_min_  = 1.;
     double      active_frac_max_  = 0.;
     double      active_pending_tau_ = 0.;  // tau of the rebuild not counted yet
+    // MUSIC_VISCOUS_FUSED=check: the substeps compared in this run, those
+    // that could not be compared, and the floats that differed
+    // (viscous_check_report).
+    long        viscous_check_substeps_ = 0;
+    long        viscous_check_failed_   = 0;
+    long long   viscous_check_diff_     = 0;
     void        active_region_step(double tau, int rk_flag, bool uploaded);
     void        active_region_tally(bool log);
     const void* curr_synced_buf_  = nullptr;
@@ -269,6 +275,9 @@ class Advance {
     // C3: log the active region's share of the blocks over this run (if it
     // was on) and reset the statistics; called at the end of a run.
     void active_region_report();
+    // MUSIC_VISCOUS_FUSED=check: log this run's comparison of the fused
+    // viscous kernel with the four kernels and reset it; end of a run.
+    void viscous_check_report();
 
     // Bring snap_curr/snap_prev back into the host arenas if the GPU has
     // been authoritative across the timestep boundary.  Multiple flavours

@@ -44,6 +44,16 @@ public:
     void dispatch_uwrhs(GPUGrid& gpu, const MUSICGridParams& params);
     void dispatch_uprhs(GPUGrid& gpu, const MUSICGridParams& params);
     void dispatch_finalize_ideal(GPUGrid& gpu, const MUSICGridParams& params);
+    // dispatch_make_du, dispatch_uwrhs, dispatch_uprhs and
+    // dispatch_first_rk_step_w_full as one kernel (gpu_viscous_fused), after
+    // dispatch_finalize_ideal; the same result bit for bit.
+    static bool has_viscous_fused() { return true; }
+    void dispatch_viscous_fused(GPUGrid& gpu, const MUSICGridParams& params);
+    // MUSIC_VISCOUS_FUSED=check: keep what the four kernels wrote into
+    // snap_future's W^{mu nu} and Pi; after dispatch_viscous_fused, the number
+    // of floats in which its result differs (synchronizes; -1: not available).
+    bool viscous_check_keep(GPUGrid& gpu);
+    long long viscous_check_compare(GPUGrid& gpu);
 
     // Block until all pending GPU work on the compute stream is done.
     void wait();
@@ -156,6 +166,9 @@ private:
     // block is factored from this at dispatch time, adapting to Neta so 2-D
     // (Neta==1) grids don't waste the eta thread dimension.
     int   max_block_threads_ = 256;
+    float*        viscous_check_buf_    = nullptr;   // MUSIC_VISCOUS_FUSED=check
+    size_t        viscous_check_floats_ = 0;
+    unsigned int* viscous_check_count_  = nullptr;
     // gather_cells: device buffers for the cell list and the gathered
     // fields, and the pinned host buffers they are copied through; grown as
     // needed (gather_cap_ cells)

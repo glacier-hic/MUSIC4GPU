@@ -891,6 +891,91 @@ three at a time took 70–90 s.
 - **Showers:** the variants have the same showers in structure (ids, status, links); the momenta
   differ by ~1e-4 GeV on Metal, since LBT reads the medium. Compare showers by structure.
 
+## Phase 10 — The viscous update as one kernel (2026-12-22)
+
+**Since the solvers stop at float resolution (Phase 7) most step kernels are limited by memory
+traffic, not by arithmetic, on a GPU that shares the host's memory.** A profile of a two-stage
+Au+Au 0–10 % job (87 × 87 × 60, one background and 10 jet legs, 6,124 substeps, GB10):
+
+| kernel | per substep | floats per cell read + written | effective rate |
+|---|---:|---:|---:|
+| `gpu_make_delta_qi_sym` | 1,405 µs | 6 + 5 | 14 GB/s (arithmetic) |
+| `gpu_first_rk_step_w_full_cpu` | 1,132 µs | 65 + 15 | 128 GB/s |
+| `gpu_make_w_source_tiled` | 532 µs | ~35 + 5 | |
+| `gpu_make_du` | 310 µs | 8 + 15 | 135 GB/s |
+| `gpu_finalize_ideal` | 291 µs | 21 + 6 | 169 GB/s |
+| `gpu_make_uwrhs` | 184 µs | 9 + 5 | 140 GB/s |
+| `gpu_make_uprhs` | 63 µs | 5 + 1 | 171 GB/s |
+
+A kernel that only reads K arrays and writes M (SoA, the grid's size) reaches ~160 GB/s on
+managed memory on this machine and ~200 GB/s on device memory, so all but `delta_qi` run at
+the machine's rate. About 200 floats per cell and substep cross the memory interface, of which
+only ~45 are the state (read `snap_curr` and `snap_prev`, write `snap_future`); the rest are
+intermediate buffers and the same arrays read again by the next kernel.
+
+**`gpu_viscous_fused`** removes the largest part: `gpu_make_du`, `gpu_make_uwrhs`,
+`gpu_make_uprhs` and `gpu_first_rk_step_w_full` in one kernel. θ, a<sup>μ</sup>,
+σ<sup>μν</sup> and the two advection fluxes stay in registers instead of going through
+`theta_buf`, `a_buf`, `sigma_buf`, `uwrhs_out` and `uprhs_out` (21 floats per cell written and
+read back), and `snap_curr`'s u is read by one kernel instead of four. It runs after
+`gpu_finalize_ideal`, as `gpu_first_rk_step_w_full` does.
+
+**The same result bit for bit, and why that took care.** The four kernels' bodies became
+per-cell functions (`gpu_du_cell`, `gpu_uwrhs_cell`, `gpu_uprhs_cell`, `gpu_w_full_cell`) that
+both paths call. With `--use_fast_math` the compiler contracts a·b − c·d into an FMA of one of
+the two products, and which one depends on the code around it. Simply inlining the four
+functions into one kernel gave other bits: the fluxes of `gpu_uwrhs_cell` differed by 1–4 ulp in
+~1 % of the cells per substep, at cells whose neighbours hold the same values (the clamped
+grid edge), where the choice decides between 0 and a rounding error in a minmod slope; a run
+then ended with 4 of 1.13 M surface cells different. Three precautions make the two paths
+agree:
+
+- `gpu_uwrhs_cell` is a real function (`__noinline__`), the same machine code in both; it takes
+  the grid values as scalars and is called first, which keeps the call cheap (a reference to the
+  kernel's `MUSICGridParams` made every thread write the structure to its stack: 1,370 instead
+  of 978 µs);
+- the fluxes' final products are `__fmul_rn`, so the consumer's sum cannot contract them;
+- the update reads `snap_curr` through pointers of its own, so that products such as Π u⁰ are
+  not shared between the flux part and the update.
+
+Forced unrolling or separate pointers for the flux part did not suffice (3.3 M and 0.28 M
+differing floats per run instead of 23 M).
+
+**Because this depends on the compiler, a build tests itself** (`MUSIC_VISCOUS_FUSED`, README.md):
+in a process's first 32 substeps and in every 512th after them both paths run, the fused
+kernel's result is set aside, the four kernels' result is kept as the state, and the two are
+compared bit for bit on the GPU (`gpu_count_bit_diff`). A build in which they differ falls back
+to the four kernels, with the results it always had, and says so. `MUSIC_VISCOUS_FUSED=check`
+compares every substep of a run.
+
+**With nvcc 12 the two paths do not agree, and such a build falls back.** On an RTX 3090
+(nvcc 12.9.86, and the kernels alone with 12.4.131; sm_86; 2026-12-22) the self-test reports
+`the fused viscous kernel differs from the four kernels in this build (7 floats in substep 3):
+the four kernels are used`, and `check` counts 1.26 M differing floats in a background's 560
+substeps, about 3 in 10,000. There the default is therefore the four kernels, with the job's
+files bit for bit those of the MUSIC before. Forced with `MUSIC_VISCOUS_FUSED=1` the difference
+stays at rounding level (at most 6 of 1.14 M surface cells per event, the droplets' energies
+within 2e-6 GeV), and the viscous update takes 392 instead of 533 µs per substep (−27 %), the
+GPU kernel time per jet event 1.07 instead of 1.15 s. That is less than on the GB10 below: a
+discrete GPU's kernels are not bound by memory traffic. Making nvcc 12 agree as well (more
+`__noinline__`, or the remaining products pinned) is open; until then the fused kernel is an
+opt-in at rounding level on such builds.
+
+**Measured** (GB10, nvcc 13.0, the job above, `nsys`):
+
+| per substep | four kernels | `gpu_viscous_fused` |
+|---|---:|---:|
+| the viscous update | 1,689 µs | 978 µs (−42 %) |
+| all step kernels | 3,917 µs | 3,275 µs |
+| GPU kernel time per jet event | 2.41 s | 2.01 s (−17 %) |
+
+`MUSIC_VISCOUS_FUSED=check`: 0 floats differ in the job's 6,124 substeps. With the fused kernel
+and with `MUSIC_VISCOUS_FUSED=0` the job's hadron files (bulk of both legs, jet fragments) and
+both legs' freeze-out surfaces (12.5 M cells with their π<sup>μν</sup> and Π) are identical to
+the build before.
+
+Metal: `has_viscous_fused()` is false, the four kernels run.
+
 ## Summary across phases (64×64×32, GB10 vs 20-thread CPU)
 
 | Phase | Change | Per-step speedup | Key kernel-level result |

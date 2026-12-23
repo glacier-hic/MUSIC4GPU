@@ -1083,32 +1083,36 @@ __global__ void gpu_finalize_ideal(
 }
 
 // ── gpu_make_uwrhs ───────────────────────────────────────────────────────────
+//
+// The cell's work is gpu_uwrhs_cell, shared with the fused viscous kernel
+// (gpu_viscous_fused): out[k] is what gpu_make_uwrhs stores in uwrhs_out.
+//
+// Not inlined, on purpose.  With --use_fast_math the compiler contracts
+// a * b - c * d into an FMA of one of the two products, and which one depends
+// on the code around it (how often each product is used after unrolling).  The
+// minmod slopes here are full of such differences of products, and at cells
+// whose neighbours hold the same values (the clamped grid edge) the choice
+// decides between 0 and a rounding error.  Inlined into the fused kernel this
+// function gave other bits than in gpu_make_uwrhs (1-4 ulp in ~1 % of the
+// fluxes per substep); as one function called from both, it is the same
+// machine code in both.
 
-__global__ void gpu_make_uwrhs(
+// The grid and step values come as scalars, not as the MUSICGridParams: a
+// reference to the kernel's copy would make every thread write the whole
+// structure to its stack for the call.
+__device__ __noinline__ void gpu_uwrhs_cell(
+    int ix, int iy, int ieta, int c,
     const float* __restrict__ Wmunu_curr,
     const float* __restrict__ u_curr,
-    float* __restrict__ uwrhs_out,
-    MUSICGridParams params,
-    const unsigned char* __restrict__ active_blk)
+    int Nx, int Ny, int Neta, int Ncells,
+    float delta_x, float delta_y, float delta_eta, float tau,
+    float theta_l, float delta_tau,
+    float out[5])
 {
-    if (gpu_block_inactive(active_blk)) return;
-    int ix   = blockIdx.x * blockDim.x + threadIdx.x;
-    int iy   = blockIdx.y * blockDim.y + threadIdx.y;
-    int ieta = blockIdx.z * blockDim.z + threadIdx.z;
-    if (ix >= params.Nx || iy >= params.Ny || ieta >= params.Neta) return;
-
-    const int Nx     = params.Nx;
-    const int Ny     = params.Ny;
-    const int Neta   = params.Neta;
-    const int Ncells = params.Ncells;
-    const int c      = cell_idx(ix, iy, ieta, Nx, Ny);
-
     const float delta[4] = {0.f,
-                            params.delta_x,
-                            params.delta_y,
-                            params.delta_eta * params.tau};
-    const float theta_l   = params.minmod_theta;
-    const float delta_tau = params.delta_tau;
+                            delta_x,
+                            delta_y,
+                            delta_eta * tau};
 
     const int DX[3]   = {1, 0, 0};
     const int DY[3]   = {0, 1, 0};
@@ -1184,16 +1188,18 @@ __global__ void gpu_make_uwrhs(
             flux += -((HWph - HWmh) / delta[direction]);
         }
 
-        uwrhs_out[k * Ncells + c] = flux * delta_tau;
+        // __fmul_rn: the rounded product, as gpu_make_uwrhs stores it.  In the
+        // fused kernel the consumer's sum would otherwise be free to contract
+        // this multiplication into an FMA, and the two kernels would differ in
+        // the last bit.
+        out[k] = __fmul_rn(flux, delta_tau);
     }
 }
 
-// ── gpu_make_uprhs ───────────────────────────────────────────────────────────
-
-__global__ void gpu_make_uprhs(
-    const float* __restrict__ pi_b_curr,
+__global__ void gpu_make_uwrhs(
+    const float* __restrict__ Wmunu_curr,
     const float* __restrict__ u_curr,
-    float* __restrict__ uprhs_out,
+    float* __restrict__ uwrhs_out,
     MUSICGridParams params,
     const unsigned char* __restrict__ active_blk)
 {
@@ -1203,11 +1209,32 @@ __global__ void gpu_make_uprhs(
     int ieta = blockIdx.z * blockDim.z + threadIdx.z;
     if (ix >= params.Nx || iy >= params.Ny || ieta >= params.Neta) return;
 
+    const int Ncells = params.Ncells;
+    const int c      = cell_idx(ix, iy, ieta, params.Nx, params.Ny);
+
+    float out[5];
+    gpu_uwrhs_cell(ix, iy, ieta, c, Wmunu_curr, u_curr,
+                   params.Nx, params.Ny, params.Neta, params.Ncells,
+                   params.delta_x, params.delta_y, params.delta_eta, params.tau,
+                   params.minmod_theta, params.delta_tau, out);
+    for (int k = 0; k < 5; k++) uwrhs_out[k * Ncells + c] = out[k];
+}
+
+// ── gpu_make_uprhs ───────────────────────────────────────────────────────────
+//
+// gpu_uprhs_cell returns what gpu_make_uprhs stores in uprhs_out (shared with
+// the fused viscous kernel).
+
+DFI float gpu_uprhs_cell(
+    int ix, int iy, int ieta, int c,
+    const float* __restrict__ pi_b_curr,
+    const float* __restrict__ u_curr,
+    const MUSICGridParams& params)
+{
     const int Nx     = params.Nx;
     const int Ny     = params.Ny;
     const int Neta   = params.Neta;
     const int Ncells = params.Ncells;
-    const int c      = cell_idx(ix, iy, ieta, Nx, Ny);
 
     const float delta[4] = {0.f,
                             params.delta_x,
@@ -1286,17 +1313,14 @@ __global__ void gpu_make_uprhs(
         flux += -((HPiph - HPimh) / delta[direction]);
     }
 
-    uprhs_out[c] = flux * delta_tau;
+    // the rounded product, as gpu_make_uprhs stores it (see gpu_uwrhs_cell)
+    return __fmul_rn(flux, delta_tau);
 }
 
-// ── gpu_make_du ──────────────────────────────────────────────────────────────
-
-__global__ void gpu_make_du(
+__global__ void gpu_make_uprhs(
+    const float* __restrict__ pi_b_curr,
     const float* __restrict__ u_curr,
-    const float* __restrict__ u_prev,
-    float* __restrict__ theta_out,
-    float* __restrict__ a_out,
-    float* __restrict__ sigma_out,
+    float* __restrict__ uprhs_out,
     MUSICGridParams params,
     const unsigned char* __restrict__ active_blk)
 {
@@ -1306,11 +1330,27 @@ __global__ void gpu_make_du(
     int ieta = blockIdx.z * blockDim.z + threadIdx.z;
     if (ix >= params.Nx || iy >= params.Ny || ieta >= params.Neta) return;
 
+    const int c = cell_idx(ix, iy, ieta, params.Nx, params.Ny);
+    uprhs_out[c] = gpu_uprhs_cell(ix, iy, ieta, c, pi_b_curr, u_curr, params);
+}
+
+// ── gpu_make_du ──────────────────────────────────────────────────────────────
+//
+// gpu_du_cell computes the cell's theta, a^mu and sigma^{mu nu} (the 10
+// components gpu_make_du stores in sigma_out, in that order); shared with the
+// fused viscous kernel.
+
+DFI void gpu_du_cell(
+    int ix, int iy, int ieta, int c,
+    const float* __restrict__ u_curr,
+    const float* __restrict__ u_prev,
+    const MUSICGridParams& params,
+    float& theta_cell_out, float a_loc[4], float sigma_vec[10])
+{
     const int Nx     = params.Nx;
     const int Ny     = params.Ny;
     const int Neta   = params.Neta;
     const int Ncells = params.Ncells;
-    const int c      = cell_idx(ix, iy, ieta, Nx, Ny);
 
     const float tau       = params.tau;
     const float delta_tau = params.delta_tau;
@@ -1367,9 +1407,8 @@ __global__ void gpu_make_du(
     float theta_cell = (-dUsup_local[0][0] + dUsup_local[1][1]
                         + dUsup_local[2][2] + dUsup_local[3][3]
                         + u[0] / tau);
-    theta_out[c] = theta_cell;
+    theta_cell_out = theta_cell;
 
-    float a_loc[4];
     for (int m = 0; m < 4; m++) {
         float s = 0.f;
         for (int n = 0; n < 4; n++) {
@@ -1377,7 +1416,6 @@ __global__ void gpu_make_du(
             s += tfac * u[n] * dUsup_local[m][n];
         }
         a_loc[m] = s;
-        a_out[m * Ncells + c] = s;
     }
 
     float sigma_local[4][4];
@@ -1417,16 +1455,42 @@ __global__ void gpu_make_du(
         sigma_local[0][0] = s / u[0];
     }
 
-    sigma_out[0 * Ncells + c] = sigma_local[0][0];
-    sigma_out[1 * Ncells + c] = sigma_local[0][1];
-    sigma_out[2 * Ncells + c] = sigma_local[0][2];
-    sigma_out[3 * Ncells + c] = sigma_local[0][3];
-    sigma_out[4 * Ncells + c] = sigma_local[1][1];
-    sigma_out[5 * Ncells + c] = sigma_local[1][2];
-    sigma_out[6 * Ncells + c] = sigma_local[1][3];
-    sigma_out[7 * Ncells + c] = sigma_local[2][2];
-    sigma_out[8 * Ncells + c] = sigma_local[2][3];
-    sigma_out[9 * Ncells + c] = sigma_local[3][3];
+    sigma_vec[0] = sigma_local[0][0];
+    sigma_vec[1] = sigma_local[0][1];
+    sigma_vec[2] = sigma_local[0][2];
+    sigma_vec[3] = sigma_local[0][3];
+    sigma_vec[4] = sigma_local[1][1];
+    sigma_vec[5] = sigma_local[1][2];
+    sigma_vec[6] = sigma_local[1][3];
+    sigma_vec[7] = sigma_local[2][2];
+    sigma_vec[8] = sigma_local[2][3];
+    sigma_vec[9] = sigma_local[3][3];
+}
+
+__global__ void gpu_make_du(
+    const float* __restrict__ u_curr,
+    const float* __restrict__ u_prev,
+    float* __restrict__ theta_out,
+    float* __restrict__ a_out,
+    float* __restrict__ sigma_out,
+    MUSICGridParams params,
+    const unsigned char* __restrict__ active_blk)
+{
+    if (gpu_block_inactive(active_blk)) return;
+    int ix   = blockIdx.x * blockDim.x + threadIdx.x;
+    int iy   = blockIdx.y * blockDim.y + threadIdx.y;
+    int ieta = blockIdx.z * blockDim.z + threadIdx.z;
+    if (ix >= params.Nx || iy >= params.Ny || ieta >= params.Neta) return;
+
+    const int Ncells = params.Ncells;
+    const int c      = cell_idx(ix, iy, ieta, params.Nx, params.Ny);
+
+    float theta_cell, a_loc[4], sigma_vec[10];
+    gpu_du_cell(ix, iy, ieta, c, u_curr, u_prev, params,
+                theta_cell, a_loc, sigma_vec);
+    theta_out[c] = theta_cell;
+    for (int m = 0; m < 4; m++)  a_out[m * Ncells + c] = a_loc[m];
+    for (int m = 0; m < 10; m++) sigma_out[m * Ncells + c] = sigma_vec[m];
 }
 
 DFI float gpu_s(float e, const float* __restrict__ s_tab, const GPUEosParams& ep) {
@@ -1821,9 +1885,29 @@ unsigned int gpu_nonfinite_count_read_and_reset(void* stream_v) {
 }
 
 // ── gpu_first_rk_step_w_full ─────────────────────────────────────────────────
+//
+// The cell's update is gpu_w_full_cell.  It takes theta, a^mu, sigma^{mu nu},
+// the advection fluxes of W (uwrhs5) and of Pi (uprhs_val) as values:
+// gpu_first_rk_step_w_full reads them from the buffers the kernels
+// gpu_make_du, gpu_make_uwrhs and gpu_make_uprhs filled; gpu_viscous_fused
+// computes them in the same kernel (gpu_du_cell, gpu_uwrhs_cell,
+// gpu_uprhs_cell), with no buffer in between.
+
+// turn_on_shear 0: W^{mu nu} and Pi of the new step are 0
+DFI bool gpu_w_full_shear_off(int c, const MUSICGridParams& params,
+                              float* __restrict__ Wmunu_future,
+                              float* __restrict__ pi_b_future)
+{
+    if (params.turn_on_shear != 0) return false;
+    for (int m = 0; m < 14; m++)
+        Wmunu_future[m * params.Ncells + c] = 0.f;
+    pi_b_future[c] = 0.f;
+    return true;
+}
 
 template <bool QR>
-__device__ __forceinline__ void gpu_first_rk_step_w_full_body(
+__device__ __forceinline__ void gpu_w_full_cell(
+    int c,
     const float* __restrict__ Wmunu_curr,
     const float* __restrict__ pi_b_curr,
     const float* __restrict__ u_curr,
@@ -1833,45 +1917,25 @@ __device__ __forceinline__ void gpu_first_rk_step_w_full_body(
     const float* __restrict__ epsilon_curr,
     const float* __restrict__ epsilon_prev,
     const float* __restrict__ u_future,
-    const float* __restrict__ uwrhs_in,
-    const float* __restrict__ theta_in,
-    const float* __restrict__ a_in,
-    const float* __restrict__ sigma_in,
+    float theta, const float a_loc[4], const float sigma_vec[10],
+    const float uwrhs5[5], float uprhs_val,
     float* __restrict__ Wmunu_future,
     float* __restrict__ pi_b_future,
     const float* __restrict__ eos_P,
     const float* __restrict__ eos_s,
     const float* __restrict__ eos_T,
     const float* __restrict__ eos_dPde,
-    const float* __restrict__ uprhs_in,
-    MUSICGridParams params,
-    GPUEosParams eos_p,
+    const MUSICGridParams& params,
+    const GPUEosParams& eos_p,
     const float* __restrict__ epsilon_future,
-    const float* __restrict__ rhob_future,
-    const unsigned char* __restrict__ active_blk)
+    const float* __restrict__ rhob_future)
 {
-    if (gpu_block_inactive(active_blk)) return;
-    int ix   = blockIdx.x * blockDim.x + threadIdx.x;
-    int iy   = blockIdx.y * blockDim.y + threadIdx.y;
-    int ieta = blockIdx.z * blockDim.z + threadIdx.z;
-    if (ix >= params.Nx || iy >= params.Ny || ieta >= params.Neta) return;
-
-    const int Nx     = params.Nx;
-    const int Ny     = params.Ny;
     const int Ncells = params.Ncells;
-    const int c      = cell_idx(ix, iy, ieta, Nx, Ny);
 
     const int   rkf       = params.rk_flag;
     const float dt        = params.delta_tau;
     const float tau_now   = params.tau;
     const float rk_norm   = 1.f / (1.f + (float)rkf);
-
-    if (params.turn_on_shear == 0) {
-        for (int m = 0; m < 14; m++)
-            Wmunu_future[m * Ncells + c] = 0.f;
-        pi_b_future[c] = 0.f;
-        return;
-    }
 
     float u_c[4], u_p[4], u_f[4];
     for (int m = 0; m < 4; m++) {
@@ -1891,13 +1955,6 @@ __device__ __forceinline__ void gpu_first_rk_step_w_full_body(
     W4[1][0]=Wc[1]; W4[1][1]=Wc[4]; W4[1][2]=Wc[5]; W4[1][3]=Wc[6];
     W4[2][0]=Wc[2]; W4[2][1]=Wc[5]; W4[2][2]=Wc[7]; W4[2][3]=Wc[8];
     W4[3][0]=Wc[3]; W4[3][1]=Wc[6]; W4[3][2]=Wc[8]; W4[3][3]=Wc[9];
-
-    float theta = theta_in[c];
-    float a_loc[4];
-    for (int m = 0; m < 4; m++) a_loc[m] = a_in[m * Ncells + c];
-
-    float sigma_vec[10];
-    for (int m = 0; m < 10; m++) sigma_vec[m] = sigma_in[m * Ncells + c];
 
     float s4[4][4];
     s4[0][0]=sigma_vec[0]; s4[0][1]=sigma_vec[1]; s4[0][2]=sigma_vec[2]; s4[0][3]=sigma_vec[3];
@@ -1935,7 +1992,7 @@ __device__ __forceinline__ void gpu_first_rk_step_w_full_body(
         int nu  = NU_LIST[k];
         int id  = WMUNU_IDX[mu][nu];
 
-        float uwrhs_flux = uwrhs_in[k * Ncells + c];
+        float uwrhs_flux = uwrhs5[k];
 
         float SW = gpu_uW_source(
                        mu, nu, W4, s4, u_c, pi_c_curr,
@@ -1984,7 +2041,7 @@ __device__ __forceinline__ void gpu_first_rk_step_w_full_body(
         float pi_c = pi_b_curr[c];
         float pi_p = pi_b_prev[c];
 
-        float p_rhs = uprhs_in[c]
+        float p_rhs = uprhs_val
                     + (-(u_c[0] * pi_c) / tau_now + theta * pi_c) * dt;
 
         float SPi = gpu_uPi_source(pi_c, theta, eps_src, Wsigma_scalar,
@@ -2071,6 +2128,64 @@ __device__ __forceinline__ void gpu_first_rk_step_w_full_body(
     pi_b_future[c] = pi_b_out;
 }
 
+// gpu_first_rk_step_w_full and gpu_first_rk_step_w_full_cpu: the buffers of
+// the three kernels before it, then the cell's update
+template <bool QR>
+__device__ __forceinline__ void gpu_first_rk_step_w_full_body(
+    const float* __restrict__ Wmunu_curr,
+    const float* __restrict__ pi_b_curr,
+    const float* __restrict__ u_curr,
+    const float* __restrict__ Wmunu_prev,
+    const float* __restrict__ pi_b_prev,
+    const float* __restrict__ u_prev,
+    const float* __restrict__ epsilon_curr,
+    const float* __restrict__ epsilon_prev,
+    const float* __restrict__ u_future,
+    const float* __restrict__ uwrhs_in,
+    const float* __restrict__ theta_in,
+    const float* __restrict__ a_in,
+    const float* __restrict__ sigma_in,
+    float* __restrict__ Wmunu_future,
+    float* __restrict__ pi_b_future,
+    const float* __restrict__ eos_P,
+    const float* __restrict__ eos_s,
+    const float* __restrict__ eos_T,
+    const float* __restrict__ eos_dPde,
+    const float* __restrict__ uprhs_in,
+    MUSICGridParams params,
+    GPUEosParams eos_p,
+    const float* __restrict__ epsilon_future,
+    const float* __restrict__ rhob_future,
+    const unsigned char* __restrict__ active_blk)
+{
+    if (gpu_block_inactive(active_blk)) return;
+    int ix   = blockIdx.x * blockDim.x + threadIdx.x;
+    int iy   = blockIdx.y * blockDim.y + threadIdx.y;
+    int ieta = blockIdx.z * blockDim.z + threadIdx.z;
+    if (ix >= params.Nx || iy >= params.Ny || ieta >= params.Neta) return;
+
+    const int Ncells = params.Ncells;
+    const int c      = cell_idx(ix, iy, ieta, params.Nx, params.Ny);
+    if (gpu_w_full_shear_off(c, params, Wmunu_future, pi_b_future)) return;
+
+    float theta = theta_in[c];
+    float a_loc[4];
+    for (int m = 0; m < 4; m++) a_loc[m] = a_in[m * Ncells + c];
+    float sigma_vec[10];
+    for (int m = 0; m < 10; m++) sigma_vec[m] = sigma_in[m * Ncells + c];
+    float uwrhs5[5];
+    for (int k = 0; k < 5; k++) uwrhs5[k] = uwrhs_in[k * Ncells + c];
+    const float uprhs_val = (params.turn_on_bulk == 1) ? uprhs_in[c] : 0.f;
+
+    gpu_w_full_cell<QR>(c, Wmunu_curr, pi_b_curr, u_curr,
+                        Wmunu_prev, pi_b_prev, u_prev,
+                        epsilon_curr, epsilon_prev, u_future,
+                        theta, a_loc, sigma_vec, uwrhs5, uprhs_val,
+                        Wmunu_future, pi_b_future,
+                        eos_P, eos_s, eos_T, eos_dPde, params, eos_p,
+                        epsilon_future, rhob_future);
+}
+
 __global__ void gpu_first_rk_step_w_full(
     const float* __restrict__ Wmunu_curr,
     const float* __restrict__ pi_b_curr,
@@ -2130,6 +2245,162 @@ __global__ void gpu_first_rk_step_w_full_cpu(
     const unsigned char* __restrict__ active_blk)
 {
     gpu_first_rk_step_w_full_body<true>(Wmunu_curr, pi_b_curr, u_curr, Wmunu_prev, pi_b_prev, u_prev, epsilon_curr, epsilon_prev, u_future, uwrhs_in, theta_in, a_in, sigma_in, Wmunu_future, pi_b_future, eos_P, eos_s, eos_T, eos_dPde, uprhs_in, params, eos_p, epsilon_future, rhob_future, active_blk);
+}
+
+// ── gpu_viscous_fused ────────────────────────────────────────────────────────
+//
+// gpu_make_du, gpu_make_uwrhs, gpu_make_uprhs and gpu_first_rk_step_w_full in
+// one kernel: theta, a^mu, sigma^{mu nu} and the two advection fluxes stay in
+// registers instead of going through theta_buf, a_buf, sigma_buf, uwrhs_out
+// and uprhs_out (21 floats per cell written and read back), and snap_curr's u
+// is read by one kernel instead of four.  Since the reconstruction solvers
+// stop at float resolution these kernels are limited by memory traffic, not
+// by arithmetic, on GPUs that share the host's memory (GB10, Apple silicon).
+// The same per-cell functions in the same order, and the result is the four
+// kernels' bit for bit.  That needs three precautions, because with
+// --use_fast_math the compiler contracts a * b + c * d into an FMA of either
+// product, and which one depends on the surrounding code:
+//   - gpu_uwrhs_cell is not inlined (see there);
+//   - the fluxes' final products are kept out of contraction (__fmul_rn in
+//     gpu_uwrhs_cell and gpu_uprhs_cell);
+//   - the update (gpu_w_full_cell) reads snap_curr and snap_prev's u through
+//     pointers of its own (Wmunu_curr_w, pi_b_curr_w, u_curr_w, u_prev_w: the
+//     same arrays, passed a second time), so that the compiler cannot share
+//     products such as Pi u^0 between the flux part and the update.
+// The contractions are the compiler's choice, so this is a property of a
+// build, not of the source: MUSIC_VISCOUS_FUSED=check compares the two paths
+// bit for bit in every substep (checked with nvcc 13.0 on a GB10).
+// Runs after gpu_finalize_ideal, as gpu_first_rk_step_w_full does (it reads
+// snap_future's u and e).
+template <bool QR>
+__device__ __forceinline__ void gpu_viscous_fused_body(
+    const float* __restrict__ Wmunu_curr,
+    const float* __restrict__ pi_b_curr,
+    const float* __restrict__ u_curr,
+    const float* __restrict__ Wmunu_curr_w,
+    const float* __restrict__ pi_b_curr_w,
+    const float* __restrict__ u_curr_w,
+    const float* __restrict__ u_prev_w,
+    const float* __restrict__ Wmunu_prev,
+    const float* __restrict__ pi_b_prev,
+    const float* __restrict__ u_prev,
+    const float* __restrict__ epsilon_curr,
+    const float* __restrict__ epsilon_prev,
+    const float* __restrict__ u_future,
+    float* __restrict__ Wmunu_future,
+    float* __restrict__ pi_b_future,
+    const float* __restrict__ eos_P,
+    const float* __restrict__ eos_s,
+    const float* __restrict__ eos_T,
+    const float* __restrict__ eos_dPde,
+    MUSICGridParams params,
+    GPUEosParams eos_p,
+    const float* __restrict__ epsilon_future,
+    const float* __restrict__ rhob_future,
+    const unsigned char* __restrict__ active_blk)
+{
+    if (gpu_block_inactive(active_blk)) return;
+    int ix   = blockIdx.x * blockDim.x + threadIdx.x;
+    int iy   = blockIdx.y * blockDim.y + threadIdx.y;
+    int ieta = blockIdx.z * blockDim.z + threadIdx.z;
+    if (ix >= params.Nx || iy >= params.Ny || ieta >= params.Neta) return;
+
+    const int c = cell_idx(ix, iy, ieta, params.Nx, params.Ny);
+    if (gpu_w_full_shear_off(c, params, Wmunu_future, pi_b_future)) return;
+
+    // gpu_uwrhs_cell first: it is a real call, and nothing else is live yet
+    float uwrhs5[5];
+    gpu_uwrhs_cell(ix, iy, ieta, c, Wmunu_curr, u_curr,
+                   params.Nx, params.Ny, params.Neta, params.Ncells,
+                   params.delta_x, params.delta_y, params.delta_eta, params.tau,
+                   params.minmod_theta, params.delta_tau, uwrhs5);
+    float theta, a_loc[4], sigma_vec[10];
+    gpu_du_cell(ix, iy, ieta, c, u_curr, u_prev, params, theta, a_loc, sigma_vec);
+    const float uprhs_val = (params.turn_on_bulk == 1)
+        ? gpu_uprhs_cell(ix, iy, ieta, c, pi_b_curr, u_curr, params) : 0.f;
+
+    gpu_w_full_cell<QR>(c, Wmunu_curr_w, pi_b_curr_w, u_curr_w,
+                        Wmunu_prev, pi_b_prev, u_prev_w,
+                        epsilon_curr, epsilon_prev, u_future,
+                        theta, a_loc, sigma_vec, uwrhs5, uprhs_val,
+                        Wmunu_future, pi_b_future,
+                        eos_P, eos_s, eos_T, eos_dPde, params, eos_p,
+                        epsilon_future, rhob_future);
+}
+
+__global__ void gpu_viscous_fused(
+    const float* __restrict__ Wmunu_curr,
+    const float* __restrict__ pi_b_curr,
+    const float* __restrict__ u_curr,
+    const float* __restrict__ Wmunu_curr_w,
+    const float* __restrict__ pi_b_curr_w,
+    const float* __restrict__ u_curr_w,
+    const float* __restrict__ u_prev_w,
+    const float* __restrict__ Wmunu_prev,
+    const float* __restrict__ pi_b_prev,
+    const float* __restrict__ u_prev,
+    const float* __restrict__ epsilon_curr,
+    const float* __restrict__ epsilon_prev,
+    const float* __restrict__ u_future,
+    float* __restrict__ Wmunu_future,
+    float* __restrict__ pi_b_future,
+    const float* __restrict__ eos_P,
+    const float* __restrict__ eos_s,
+    const float* __restrict__ eos_T,
+    const float* __restrict__ eos_dPde,
+    MUSICGridParams params,
+    GPUEosParams eos_p,
+    const float* __restrict__ epsilon_future,
+    const float* __restrict__ rhob_future,
+    const unsigned char* __restrict__ active_blk)
+{
+    gpu_viscous_fused_body<false>(Wmunu_curr, pi_b_curr, u_curr, Wmunu_curr_w, pi_b_curr_w, u_curr_w, u_prev_w, Wmunu_prev, pi_b_prev, u_prev, epsilon_curr, epsilon_prev, u_future, Wmunu_future, pi_b_future, eos_P, eos_s, eos_T, eos_dPde, params, eos_p, epsilon_future, rhob_future, active_blk);
+}
+
+// the same with the CPU's shear regulator (quest_revert_as_cpu 1)
+__global__ void gpu_viscous_fused_cpu(
+    const float* __restrict__ Wmunu_curr,
+    const float* __restrict__ pi_b_curr,
+    const float* __restrict__ u_curr,
+    const float* __restrict__ Wmunu_curr_w,
+    const float* __restrict__ pi_b_curr_w,
+    const float* __restrict__ u_curr_w,
+    const float* __restrict__ u_prev_w,
+    const float* __restrict__ Wmunu_prev,
+    const float* __restrict__ pi_b_prev,
+    const float* __restrict__ u_prev,
+    const float* __restrict__ epsilon_curr,
+    const float* __restrict__ epsilon_prev,
+    const float* __restrict__ u_future,
+    float* __restrict__ Wmunu_future,
+    float* __restrict__ pi_b_future,
+    const float* __restrict__ eos_P,
+    const float* __restrict__ eos_s,
+    const float* __restrict__ eos_T,
+    const float* __restrict__ eos_dPde,
+    MUSICGridParams params,
+    GPUEosParams eos_p,
+    const float* __restrict__ epsilon_future,
+    const float* __restrict__ rhob_future,
+    const unsigned char* __restrict__ active_blk)
+{
+    gpu_viscous_fused_body<true>(Wmunu_curr, pi_b_curr, u_curr, Wmunu_curr_w, pi_b_curr_w, u_curr_w, u_prev_w, Wmunu_prev, pi_b_prev, u_prev, epsilon_curr, epsilon_prev, u_future, Wmunu_future, pi_b_future, eos_P, eos_s, eos_T, eos_dPde, params, eos_p, epsilon_future, rhob_future, active_blk);
+}
+
+// ── Bitwise comparison of two float arrays ──────────────────────────────────
+// Adds the number of elements of a[0..n) and b[0..n) that differ in their bits
+// to *count (MUSIC_VISCOUS_FUSED=check).
+__global__ void gpu_count_bit_diff(const float* __restrict__ a,
+                                   const float* __restrict__ b,
+                                   long long n, unsigned int* count)
+{
+    const long long stride = static_cast<long long>(blockDim.x) * gridDim.x;
+    unsigned int local = 0u;
+    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n; i += stride) {
+        local += (__float_as_int(a[i]) != __float_as_int(b[i])) ? 1u : 0u;
+    }
+    if (local) atomicAdd(count, local);
 }
 
 // ── Max-reduction over epsilon and rhob ───────────────────────────────────────
