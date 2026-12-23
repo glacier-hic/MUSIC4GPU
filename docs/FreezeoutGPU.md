@@ -112,6 +112,27 @@ the GPU's hadron files identical at 1 and 5 threads (deterministic);
 `freeze_out_surface_gpu 0` identical to the code before. The unit test passes
 with GCC (the double version bit for bit).
 
+### The host's share of a check (2026-12-22)
+
+On a discrete GPU the search's kernels are a small part of its time: on an RTX 3090
+(Threadripper 3960X; two-stage 0–10 % Au+Au job, 1 background and 10 jet legs)
+`advance.freezeout_surface_gpu` took 4.6 s of which the kernels 0.57 s. Most of the rest was
+host work around the surface vector: `MUSIC::run_hydro` made a new `Evolve` for every run, so
+every leg grew a new `std::vector<SurfaceCell>` to the surface's size again (~140 MB), with
+its copies and the page faults of about twice that size: 0.28 s per leg there. The flags of
+all cubes were also walked one by one (0.05 s per leg).
+
+Now the new `Evolve` takes over the last run's surface storage, emptied
+(`MUSIC::new_evolve`), and the flags are skipped eight at a time where they are zero. Both
+give the same surface, cell for cell. The CPU search fills the same vector, so it is spared
+the same growth (not timed). On the GB10 (same job, everything else on the GPU as well): the search 4.05 → 2.90 s
+per job, 0.37 → 0.26 s per leg, the hydro part of a jet event 2.11 → 1.96 s. The background's
+first run still grows its vector once.
+
+Still on the host per leg: the pinned staging buffers of the GPU grid are allocated and freed
+in every run (about 0.1 s per leg on the RTX 3090), and `resize` zeroes the new cells before
+the copy from the device overwrites them.
+
 ### When to turn it on
 
 **GB10, one job alone** (pTHat 30-40, MATTER + LBT, 10 iSS samples, 5

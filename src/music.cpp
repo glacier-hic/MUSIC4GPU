@@ -149,9 +149,23 @@ void MUSIC::initialize_hydro_xscape(int nx, int ny, int nz,
 
 
 //! this is a shell function to run hydro
-int MUSIC::run_hydro() {
+//! A new Evolve for the next run.  It takes over the storage of the last
+//! run's freeze-out surface vector, emptied: the old Evolve is destroyed
+//! here in any case, and without this every run grows a new vector to the
+//! surface's size again (~140 MB for a 0-10 % Au+Au leg; its copies and the
+//! page faults of about twice its size took 0.3 s per jet leg on a
+//! Threadripper 3960X with the GPU's surface search).  The contents are not
+//! kept.
+void MUSIC::new_evolve() {
+    std::vector<SurfaceCell> storage;
+    if (evolve_ptr_) storage = evolve_ptr_->take_surface_storage();
     evolve_ptr_= std::make_shared<Evolve> (eos, DATA, hydro_source_terms_ptr,
                                            hydro_source_terms_from_jet_ptr_);
+    evolve_ptr_->give_surface_storage(std::move(storage));
+}
+
+int MUSIC::run_hydro() {
+    new_evolve();
     checkpoint_.reset();
     if (checkpoint_tau_ > 0.) {
         checkpoint_ = std::make_shared<MusicCheckpoint>();
@@ -184,8 +198,7 @@ void MUSIC::prepare_run_hydro_one_time_step() {
     freezeoutFieldPrev_.resizeFields(DATA.nx, DATA.ny, DATA.neta);
     freezeoutFieldCurr_.resizeFields(DATA.nx, DATA.ny, DATA.neta);
 
-    evolve_ptr_= std::make_shared<Evolve> (eos, DATA, hydro_source_terms_ptr,
-                                           hydro_source_terms_from_jet_ptr_);
+    new_evolve();
     currTauIdx = 0;
 
     if (hydro_info_ptr == nullptr && DATA.store_hydro_info_in_memory == 1) {

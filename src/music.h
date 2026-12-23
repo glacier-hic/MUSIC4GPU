@@ -34,6 +34,8 @@ class MUSIC {
     EOS eos;
 
     std::shared_ptr<Evolve> evolve_ptr_;
+    //! a new Evolve for the next run, with the last run's surface storage
+    void new_evolve();
 
     Fields arenaFieldsPrev_;
     Fields arenaFieldsCurr_;
