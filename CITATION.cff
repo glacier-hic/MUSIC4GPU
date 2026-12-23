@@ -27,8 +27,8 @@ authors:
     family-names: Denicol
   - given-names: Matthew
     family-names: Luzum
-version: 1.4.1gpu
-date-released: "2026-12-14"
+version: 1.5gpu
+date-released: "2026-12-22"
 license: GPL-2.0-or-later
 repository-code: "https://github.com/glacier-hic/MUSIC4GPU"
 url: "https://github.com/MUSIC-fluid/MUSIC"
