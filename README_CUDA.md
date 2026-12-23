@@ -1077,6 +1077,13 @@ discrete GPU's kernels are not bound by memory traffic. Making nvcc 12 agree as 
 `__noinline__`, or the remaining products pinned) is open; until then the fused kernel is an
 opt-in at rounding level on such builds.
 
+**nvcc 13.2 and 12.6 do not agree either.** In GLACIER 1.4.0's production images, run on the
+GB10 (2026-12-22): the `cu130` image is built with nvcc 13.2 (CUDA 13.2.1, sm_90 to sm_121),
+its self-test stops at substep 3 or 4, and `check` counts 239 to 303 thousand differing floats
+in a leg of 534 to 566 substeps, about 500 per substep on the 87 × 87 × 60 grid; the `cu126`
+image (nvcc 12.6) stops at substep 3. Both run the four kernels by default. So far only nvcc
+13.0.88, a source build on the GB10, reproduces the four kernels bit for bit.
+
 **Measured** (GB10, nvcc 13.0, the job above, `nsys`):
 
 | per substep | four kernels | `gpu_viscous_fused` |
