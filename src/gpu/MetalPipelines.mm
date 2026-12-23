@@ -43,6 +43,10 @@ MetalPipelines& MetalPipelines::instance() {
 }
 
 MetalPipelines::~MetalPipelines() {
+    if (viscous_check_buf_) { CFRelease(viscous_check_buf_); }
+    if (pso_viscous_fused_cpu_) { CFRelease(pso_viscous_fused_cpu_); }
+    if (pso_viscous_fused_)     { CFRelease(pso_viscous_fused_); }
+    if (pso_ideal_faces_)       { CFRelease(pso_ideal_faces_); }
     if (nonfinite_buf_) { CFRelease(nonfinite_buf_); }
     if (evo_pack_buf_) { CFRelease(evo_pack_buf_); }
     if (pso_active_freeze_) { CFRelease(pso_active_freeze_); }
@@ -293,6 +297,53 @@ bool MetalPipelines::initialize(const char* metallib_path) {
         id<MTLComputePipelineState> ps =
             f ? [dev newComputePipelineStateWithFunction:f error:&err] : nil;
         if (ps) *kv.second = (__bridge_retained void*)ps;
+    }
+
+    // 13. The fused viscous kernel (gpu_viscous_fused, and
+    // gpu_viscous_fused_cpu for quest_revert_as_cpu 1).  Optional: without
+    // them (an older metallib), or if a pipeline cannot run the 8 x 8 x 4
+    // threadgroups of the step kernels, dispatch_viscous_fused dispatches the
+    // four viscous kernels and viscous_check_keep fails (MetalPipelines.h).
+    for (auto kv : {std::make_pair("gpu_viscous_fused",     &pso_viscous_fused_),
+                    std::make_pair("gpu_viscous_fused_cpu", &pso_viscous_fused_cpu_)}) {
+        id<MTLFunction> f = [lib newFunctionWithName:
+                                 [NSString stringWithUTF8String:kv.first]];
+        id<MTLComputePipelineState> ps =
+            f ? [dev newComputePipelineStateWithFunction:f error:&err] : nil;
+        if (ps) *kv.second = (__bridge_retained void*)ps;
+    }
+    for (void** p : {&pso_viscous_fused_, &pso_viscous_fused_cpu_}) {
+        if (*p && [(__bridge id<MTLComputePipelineState>)*p
+                      maxTotalThreadsPerThreadgroup] < 8 * 8 * 4) {
+            CFRelease(*p);
+            *p = nullptr;
+        }
+    }
+    if (!pso_viscous_fused_ || !pso_viscous_fused_cpu_) {
+        fprintf(stderr, "[MUSIC-GPU] gpu_viscous_fused is not usable from this "
+                        "library: the four viscous kernels run.\n");
+    }
+
+    // 14. kt_face_flux: gpu_ideal_faces.  Optional: without it (an older
+    // metallib), or if its pipeline cannot run threadgroups of 8 x 8 x 2
+    // threads with the kernel's threadgroup memory (26,880 bytes; Apple
+    // silicon GPUs have 32 KB), dispatch_ideal_faces dispatches the fluxes
+    // per cell (MetalPipelines.h).
+    {
+        id<MTLFunction> f = [lib newFunctionWithName:@"gpu_ideal_faces"];
+        id<MTLComputePipelineState> ps =
+            f ? [dev newComputePipelineStateWithFunction:f error:&err] : nil;
+        if (ps) pso_ideal_faces_ = (__bridge_retained void*)ps;
+        if (ps && ([ps maxTotalThreadsPerThreadgroup] < 8 * 8 * 2
+                   || [ps staticThreadgroupMemoryLength]
+                          > [dev maxThreadgroupMemoryLength])) {
+            CFRelease(pso_ideal_faces_);
+            pso_ideal_faces_ = nullptr;
+        }
+        if (!pso_ideal_faces_) {
+            fprintf(stderr, "[MUSIC-GPU] gpu_ideal_faces is not usable from this "
+                            "library: kt_face_flux 1 computes the fluxes per cell.\n");
+        }
     }
 
     // Non-finite counter for gpu_first_rk_step_w_full (buffer 24): one uint32,
@@ -818,6 +869,83 @@ void MetalPipelines::dispatch_finalize_ideal(GPUGrid& gpu, const MUSICGridParams
     }
 }
 
+// ── dispatch_ideal_faces ─────────────────────────────────────────────────────
+//
+// Dispatches gpu_ideal_faces (kt_face_flux 1): the KT fluxes once per face
+// and the ideal step's update in one kernel, in place of dispatch_delta_qi
+// (with the symmetric fallback) and dispatch_finalize_ideal.  Reads
+// snap_curr, dwmn (so after dispatch_w_source), snap_prev and qi_source_buf;
+// writes snap_future's e, rhob and u.  Slower than the two on an M3 Max.
+//
+// Threadgroups of 8 x 8 x 2 threads, not 8 x 8 x 4: the kernel's threadgroup
+// memory is laid out for exactly that shape (IF_BX, IF_BY, IF_BZ in
+// music_kernels.metal), and it takes the active region's flag from the
+// 8 x 8 x 4 block its threadgroup lies in.
+//
+// Without the kernel (see initialize) the fluxes per cell and the finalize
+// kernel are dispatched: what Advance does with kt_face_flux 0.
+
+void MetalPipelines::dispatch_ideal_faces(GPUGrid& gpu, const MUSICGridParams& params) {
+    if (!ready_) return;
+    if (!pso_ideal_faces_) {
+        dispatch_delta_qi(gpu, params);
+        dispatch_finalize_ideal(gpu, params);
+        return;
+    }
+
+    auto q   = (__bridge id<MTLCommandQueue>)        cmd_queue_;
+    auto pso = (__bridge id<MTLComputePipelineState>)pso_ideal_faces_;
+
+    int    n_handles = gpu.buf_handle_count();
+    void** handles   = gpu.buf_handle_ptr();
+    auto get_buf = [&](const float* ptr) -> id<MTLBuffer> {
+        return buffer_for_ptr(handles, n_handles, ptr);
+    };
+
+    const bool own_cb = (batch_cb_ == nullptr);
+    id<MTLCommandBuffer> cb = own_cb
+        ? [q commandBuffer]
+        : (__bridge id<MTLCommandBuffer>)batch_cb_;
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+
+    // Binding order — must match gpu_ideal_faces in music_kernels.metal.
+    [enc setBuffer:get_buf(gpu.snap_curr.epsilon)   offset:0 atIndex:0];
+    [enc setBuffer:get_buf(gpu.snap_curr.rhob)      offset:0 atIndex:1];
+    [enc setBuffer:get_buf(gpu.snap_curr.u)         offset:0 atIndex:2];
+    [enc setBuffer:get_buf(gpu.dwmn)                offset:0 atIndex:3];
+    [enc setBuffer:get_buf(gpu.snap_prev.epsilon)   offset:0 atIndex:4];
+    [enc setBuffer:get_buf(gpu.snap_prev.rhob)      offset:0 atIndex:5];
+    [enc setBuffer:get_buf(gpu.snap_prev.u)         offset:0 atIndex:6];
+    [enc setBuffer:get_buf(gpu.snap_future.epsilon) offset:0 atIndex:7];
+    [enc setBuffer:get_buf(gpu.snap_future.rhob)    offset:0 atIndex:8];
+    [enc setBuffer:get_buf(gpu.snap_future.u)       offset:0 atIndex:9];
+    [enc setBuffer:get_buf(gpu.eos_P)               offset:0 atIndex:10];
+    [enc setBuffer:get_buf(gpu.eos_dPde)            offset:0 atIndex:11];
+    [enc setBytes:&params          length:sizeof(params)          atIndex:12];
+    [enc setBytes:&gpu.eos_params  length:sizeof(gpu.eos_params)  atIndex:13];
+    [enc setBuffer:get_buf(gpu.qi_source_buf)       offset:0 atIndex:14];
+
+    // C3: the active-region flags (buffer 15) and active_on (16)
+    bind_active((__bridge void*)enc, gpu, 15);
+
+    // the kernel's shape: half an 8 x 8 x 4 block in eta
+    MTLSize threads_per_group = MTLSizeMake(8, 8, 2);
+    MTLSize num_groups = MTLSizeMake(
+        (gpu.Nx()   + 7) / 8,
+        (gpu.Ny()   + 7) / 8,
+        (gpu.Neta() + 1) / 2
+    );
+
+    [enc dispatchThreadgroups:num_groups threadsPerThreadgroup:threads_per_group];
+    [enc endEncoding];
+    if (own_cb) {
+        [cb commit];
+        if (cmd_buf_) CFRelease(cmd_buf_);
+        cmd_buf_ = (__bridge_retained void*)cb;
+    }
+}
+
 // ── dispatch_uwrhs ───────────────────────────────────────────────────────────
 //
 // Dispatches gpu_make_uwrhs: the KT flux divergence of (u^a W^{mu nu}) for
@@ -1039,6 +1167,182 @@ void MetalPipelines::dispatch_uprhs(GPUGrid& gpu, const MUSICGridParams& params)
         if (cmd_buf_) CFRelease(cmd_buf_);
         cmd_buf_ = (__bridge_retained void*)cb;
     }
+}
+
+// ── dispatch_viscous_fused ───────────────────────────────────────────────────
+//
+// Dispatches gpu_viscous_fused: gpu_make_du, gpu_make_uwrhs, gpu_make_uprhs
+// and gpu_first_rk_step_w_full in one kernel (music_kernels.metal).  Reads
+// snap_curr, snap_prev and snap_future's e and u (so after
+// dispatch_finalize_ideal); writes snap_future.Wmunu + snap_future.pi_b.
+// Not faster than the four on an M3 Max, and not bit-identical to them.
+//
+// Without the kernel (see initialize) the four kernels are dispatched here
+// instead, so that MUSIC_VISCOUS_FUSED=1 still evolves W^{mu nu} and Pi.  The
+// first three read snap_curr and snap_prev only, which
+// dispatch_finalize_ideal does not write, so at this point of the queue they
+// give what they give at the start of the substep.
+
+void MetalPipelines::dispatch_viscous_fused(GPUGrid& gpu,
+                                            const MUSICGridParams& params) {
+    if (!ready_) return;
+    if (!pso_viscous_fused_ || !pso_viscous_fused_cpu_) {
+        dispatch_make_du(gpu, params);
+        dispatch_uwrhs(gpu, params);
+        if (params.turn_on_bulk == 1) dispatch_uprhs(gpu, params);
+        dispatch_first_rk_step_w_full(gpu, params);
+        return;
+    }
+
+    auto q   = (__bridge id<MTLCommandQueue>)        cmd_queue_;
+    // the CPU's shear regulator is a pipeline of its own
+    // (gpu_viscous_fused_cpu)
+    auto pso = (__bridge id<MTLComputePipelineState>)(
+        gpu.quest_revert_cpu ? pso_viscous_fused_cpu_ : pso_viscous_fused_);
+
+    int    n_handles = gpu.buf_handle_count();
+    void** handles   = gpu.buf_handle_ptr();
+    auto get_buf = [&](const float* ptr) -> id<MTLBuffer> {
+        return buffer_for_ptr(handles, n_handles, ptr);
+    };
+
+    const bool own_cb = (batch_cb_ == nullptr);
+    id<MTLCommandBuffer> cb = own_cb
+        ? [q commandBuffer]
+        : (__bridge id<MTLCommandBuffer>)batch_cb_;
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+
+    // Binding order — must match gpu_viscous_fused in music_kernels.metal.
+    [enc setBuffer:get_buf(gpu.snap_curr.Wmunu)     offset:0 atIndex:0];
+    [enc setBuffer:get_buf(gpu.snap_curr.pi_b)      offset:0 atIndex:1];
+    [enc setBuffer:get_buf(gpu.snap_curr.u)         offset:0 atIndex:2];
+    // the same three and snap_prev's u again: the pointers of the kernel's
+    // update part (see the kernel)
+    [enc setBuffer:get_buf(gpu.snap_curr.Wmunu)     offset:0 atIndex:3];
+    [enc setBuffer:get_buf(gpu.snap_curr.pi_b)      offset:0 atIndex:4];
+    [enc setBuffer:get_buf(gpu.snap_curr.u)         offset:0 atIndex:5];
+    [enc setBuffer:get_buf(gpu.snap_prev.u)         offset:0 atIndex:6];
+    [enc setBuffer:get_buf(gpu.snap_prev.Wmunu)     offset:0 atIndex:7];
+    [enc setBuffer:get_buf(gpu.snap_prev.pi_b)      offset:0 atIndex:8];
+    [enc setBuffer:get_buf(gpu.snap_prev.u)         offset:0 atIndex:9];
+    [enc setBuffer:get_buf(gpu.snap_curr.epsilon)   offset:0 atIndex:10];
+    [enc setBuffer:get_buf(gpu.snap_prev.epsilon)   offset:0 atIndex:11];
+    [enc setBuffer:get_buf(gpu.snap_future.u)       offset:0 atIndex:12];
+    [enc setBuffer:get_buf(gpu.snap_future.Wmunu)   offset:0 atIndex:13];
+    [enc setBuffer:get_buf(gpu.snap_future.pi_b)    offset:0 atIndex:14];
+    [enc setBuffer:get_buf(gpu.eos_P)               offset:0 atIndex:15];
+    [enc setBuffer:get_buf(gpu.eos_s)               offset:0 atIndex:16];
+    [enc setBuffer:get_buf(gpu.eos_T)               offset:0 atIndex:17];
+    [enc setBuffer:get_buf(gpu.eos_dPde)            offset:0 atIndex:18];
+    [enc setBytes:&params          length:sizeof(params)          atIndex:19];
+    [enc setBytes:&gpu.eos_params  length:sizeof(gpu.eos_params)  atIndex:20];
+    [enc setBuffer:get_buf(gpu.snap_future.epsilon) offset:0 atIndex:21];
+    [enc setBuffer:get_buf(gpu.snap_future.rhob)    offset:0 atIndex:22];
+    // the counter of gpu_first_rk_step_w_full (read_and_reset_nonfinite)
+    [enc setBuffer:(__bridge id<MTLBuffer>)nonfinite_buf_ offset:0 atIndex:23];
+
+    // C3: the active-region flags (buffer 24) and active_on (25)
+    bind_active((__bridge void*)enc, gpu, 24);
+
+    MTLSize threads_per_group = MTLSizeMake(8, 8, 4);
+    MTLSize num_groups = MTLSizeMake(
+        (gpu.Nx()   + 7) / 8,
+        (gpu.Ny()   + 7) / 8,
+        (gpu.Neta() + 3) / 4
+    );
+
+    [enc dispatchThreadgroups:num_groups threadsPerThreadgroup:threads_per_group];
+    [enc endEncoding];
+    if (own_cb) {
+        [cb commit];
+        if (cmd_buf_) CFRelease(cmd_buf_);
+        cmd_buf_ = (__bridge_retained void*)cb;
+    }
+}
+
+// ── viscous_check_keep, viscous_check_compare ────────────────────────────────
+//
+// Advance's test of the fused viscous kernel and MUSIC_VISCOUS_FUSED=check
+// (advance.cpp), as the CUDAPipelines methods.  In a substep that compares,
+// Advance calls, in one batch: dispatch_viscous_fused, viscous_check_keep,
+// dispatch_first_rk_step_w_full, viscous_check_compare.
+//
+// viscous_check_keep copies snap_future's W^{mu nu} and Pi (there: what
+// gpu_viscous_fused wrote) into a buffer of this singleton, with a blit in
+// the open batch, so in order between the kernel before it and the one after.
+// false without the fused kernel (nothing to compare; Advance then goes on
+// with the four kernels) or without the buffer.
+//
+// viscous_check_compare counts the floats in which snap_future (there: what
+// the four kernels wrote since) differs from that copy bit for bit.  The
+// buffers are shared, so it counts on the host, once the queue is done: it
+// commits the open batch and waits.  No batch is open afterwards; Advance's
+// end_batch() and wait() then do nothing, and a dispatch after this call
+// would get a command buffer of its own.  -1 without a copy.
+
+bool MetalPipelines::viscous_check_keep(GPUGrid& gpu) {
+    if (!ready_ || !pso_viscous_fused_ || !pso_viscous_fused_cpu_) return false;
+    const size_t nc   = static_cast<size_t>(gpu.Ncells());
+    const size_t nw   = static_cast<size_t>(GPU_WMUNU_COMPS) * nc;
+    const size_t need = nw + nc;
+    if (viscous_check_floats_ < need) {
+        // a command buffer still using the old one retains it
+        if (viscous_check_buf_) { CFRelease(viscous_check_buf_); viscous_check_buf_ = nullptr; }
+        viscous_check_floats_ = 0;
+        auto dev = (__bridge id<MTLDevice>)device_;
+        id<MTLBuffer> b = [dev newBufferWithLength:need * sizeof(float)
+                                           options:MTLResourceStorageModeShared];
+        if (!b) return false;
+        viscous_check_buf_    = (__bridge_retained void*)b;
+        viscous_check_floats_ = need;
+    }
+    id<MTLBuffer> keep = (__bridge id<MTLBuffer>)viscous_check_buf_;
+
+    int    n_handles = gpu.buf_handle_count();
+    void** handles   = gpu.buf_handle_ptr();
+    id<MTLBuffer> w_buf = buffer_for_ptr(handles, n_handles, gpu.snap_future.Wmunu);
+    id<MTLBuffer> p_buf = buffer_for_ptr(handles, n_handles, gpu.snap_future.pi_b);
+    if (!w_buf || !p_buf) return false;
+
+    bool own;
+    void* cbp = open_cb(own);
+    auto cb = (__bridge id<MTLCommandBuffer>)cbp;
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromBuffer:w_buf sourceOffset:0 toBuffer:keep
+       destinationOffset:0 size:nw * sizeof(float)];
+    [blit copyFromBuffer:p_buf sourceOffset:0 toBuffer:keep
+       destinationOffset:nw * sizeof(float) size:nc * sizeof(float)];
+    [blit endEncoding];
+    close_cb(cbp, own);
+    return true;
+}
+
+long long MetalPipelines::viscous_check_compare(GPUGrid& gpu) {
+    if (!ready_ || !viscous_check_buf_) return -1;
+    const size_t nc = static_cast<size_t>(gpu.Ncells());
+    const size_t nw = static_cast<size_t>(GPU_WMUNU_COMPS) * nc;
+    if (viscous_check_floats_ < nw + nc) return -1;
+
+    // the copy and the kernels around it have to be done before the host
+    // reads: commit the open batch (if any), wait for the queue
+    end_batch();
+    wait();
+
+    const float* kept = static_cast<const float*>(
+        [(__bridge id<MTLBuffer>)viscous_check_buf_ contents]);
+    auto differing = [](const float* a, const float* b, size_t n) {
+        long long d = 0;
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t x, y;
+            std::memcpy(&x, a + i, sizeof(x));
+            std::memcpy(&y, b + i, sizeof(y));
+            d += (x != y) ? 1 : 0;
+        }
+        return d;
+    };
+    return differing(kept, gpu.snap_future.Wmunu, nw)
+         + differing(kept + nw, gpu.snap_future.pi_b, nc);
 }
 
 // ── command buffers ──────────────────────────────────────────────────────────

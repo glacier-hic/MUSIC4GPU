@@ -83,16 +83,47 @@ public:
     // Must be called after dispatch_w_source AND dispatch_delta_qi for the
     // same RK step; non-blocking, sync with wait().
     void dispatch_finalize_ideal(GPUGrid& gpu, const MUSICGridParams& params);
-    // The fused viscous kernel (CUDA's gpu_viscous_fused) is not ported to
-    // Metal yet: the four kernels run.
-    static bool has_viscous_fused() { return false; }
-    void dispatch_viscous_fused(GPUGrid&, const MUSICGridParams&) {}
-    bool viscous_check_keep(GPUGrid&) { return false; }
-    long long viscous_check_compare(GPUGrid&) { return -1; }
-    // kt_face_flux (CUDA's gpu_ideal_faces) is not ported to Metal yet: the
-    // fluxes per cell.
-    static bool has_ideal_faces() { return false; }
-    void dispatch_ideal_faces(GPUGrid&, const MUSICGridParams&) {}
+
+    // The viscous update as one kernel (gpu_viscous_fused), as CUDAPipelines:
+    // dispatch_make_du, dispatch_uwrhs, dispatch_uprhs and
+    // dispatch_first_rk_step_w_full in one, after dispatch_finalize_ideal.
+    // Run on an M3 Max (2026-12-22): the four kernels' result at rounding
+    // level, not bit for bit (about 13 % of the floats differ), and not
+    // faster; on Metal Advance therefore runs the four kernels unless
+    // MUSIC_VISCOUS_FUSED=1 (or check).
+    // has_viscous_fused() says that this back-end has the kernel, not that
+    // the loaded metallib does.  Without it (an older metallib, or a pipeline
+    // that cannot run 8 x 8 x 4 threadgroups) dispatch_viscous_fused
+    // dispatches the four kernels instead, and viscous_check_keep returns
+    // false, so that Advance's test of the fused kernel fails and it goes on
+    // with the four kernels (with MUSIC_VISCOUS_FUSED=check every substep
+    // then counts as not compared, and runs the four kernels twice).
+    static bool has_viscous_fused() { return true; }
+    void dispatch_viscous_fused(GPUGrid& gpu, const MUSICGridParams& params);
+    // Advance's test and MUSIC_VISCOUS_FUSED=check.  viscous_check_keep: a
+    // copy of snap_future's W^{mu nu} and Pi as they are at this point of the
+    // queue (a blit, in the open batch if there is one).
+    // viscous_check_compare: the number of floats in which snap_future
+    // differs from that copy bit for bit, -1 if there is none.  The count is
+    // made on the host (shared memory), so it commits the open batch and
+    // waits for the queue; no batch is open afterwards, and the caller's
+    // end_batch() and wait() have nothing left to do.
+    bool viscous_check_keep(GPUGrid& gpu);
+    long long viscous_check_compare(GPUGrid& gpu);
+
+    // kt_face_flux 1: the KT fluxes once per face (gpu_ideal_faces), in
+    // place of dispatch_delta_qi and dispatch_finalize_ideal, after
+    // dispatch_w_source.  As CUDAPipelines, but on threadgroups of 8 x 8 x 2
+    // threads (the threadgroup memory of Apple GPUs; see the kernel).
+    // Run on an M3 Max (2026-12-22): the per-cell fluxes' result at rounding
+    // level, but slower (the ideal step +33 %): leave kt_face_flux 0 on Metal.
+    // has_ideal_faces() says that this back-end has the kernel, not that the
+    // loaded metallib does.  Without a usable one (an older metallib, or a
+    // pipeline that cannot run those threadgroups with their threadgroup
+    // memory) dispatch_ideal_faces dispatches dispatch_delta_qi and
+    // dispatch_finalize_ideal instead: the fluxes per cell.
+    static bool has_ideal_faces() { return true; }
+    void dispatch_ideal_faces(GPUGrid& gpu, const MUSICGridParams& params);
 
     // GPU max-reduction over snap_curr.  On Apple Silicon (coherent memory)
     // the managed buffers are directly readable on the CPU, so this scans
@@ -193,11 +224,16 @@ private:
     void*  pso_delta_qi_  = nullptr;  // id<MTLComputePipelineState>
     void*  pso_delta_qi_sym_ = nullptr;  // the same, symmetric_flux_fallback
     void*  pso_finalize_  = nullptr;  // id<MTLComputePipelineState>
+    // gpu_ideal_faces; null if the metallib has no usable one
+    void*  pso_ideal_faces_ = nullptr;  // id<MTLComputePipelineState>
     void*  pso_uwrhs_     = nullptr;  // id<MTLComputePipelineState>
     void*  pso_make_du_   = nullptr;  // id<MTLComputePipelineState>
     void*  pso_w_full_cpu_ = nullptr;  // the same, quest_revert_as_cpu
     void*  pso_w_full_    = nullptr;  // id<MTLComputePipelineState>
     void*  pso_uprhs_     = nullptr;  // id<MTLComputePipelineState>
+    // gpu_viscous_fused; null if the metallib has no usable one
+    void*  pso_viscous_fused_     = nullptr;  // id<MTLComputePipelineState>
+    void*  pso_viscous_fused_cpu_ = nullptr;  // the same, quest_revert_as_cpu
     void*  pso_pack_evo_  = nullptr;  // id<MTLComputePipelineState> (Phase 2b)
     void*  pso_active_mark_   = nullptr;  // id<MTLComputePipelineState> (C3)
     void*  pso_active_freeze_ = nullptr;  // id<MTLComputePipelineState> (C3)
@@ -212,6 +248,10 @@ private:
     // one uint32 (atomic_uint in the kernel): see read_and_reset_nonfinite
     void*  nonfinite_buf_   = nullptr;  // id<MTLBuffer>
     size_t evo_pack_floats_ = 0;
+    // viscous_check_keep's copy: 15 floats per cell (W^{mu nu}, then Pi) in a
+    // shared buffer, allocated at the first call
+    void*  viscous_check_buf_    = nullptr;  // id<MTLBuffer>
+    size_t viscous_check_floats_ = 0;
 
     // The command buffer for the next encoder: the open batch, or a new one
     // (own = true) that close_cb commits and keeps in cmd_buf_ for wait().

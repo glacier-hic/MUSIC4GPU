@@ -449,7 +449,15 @@ static int viscous_fused_mode_from_env() {
     if (v && std::strcmp(v, "0") == 0)     return VISCOUS_FOUR;
     if (v && std::strcmp(v, "1") == 0)     return VISCOUS_FUSED;
     if (v && std::strcmp(v, "check") == 0) return VISCOUS_CHECK;
+#ifdef USE_METAL
+    // Metal's fast math contracts the fused kernel differently (about 13 % of
+    // the floats differ, at rounding) and it is not faster on an M3 Max: the
+    // four kernels unless asked for, so that no job depends on what the
+    // self-test finds in its first substeps.
+    return VISCOUS_FOUR;
+#else
     return VISCOUS_AUTO;
+#endif
 }
 static ViscousFusedState& viscous_fused_state() {
     static ViscousFusedState state;
