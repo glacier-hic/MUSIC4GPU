@@ -6,7 +6,9 @@
 #include <cstdint>
 #ifdef __linux__
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
+#include <algorithm>
 #include "util.h"
 #include "HydroinfoMUSIC.h"
 
@@ -45,8 +47,27 @@ void HydroinfoMUSIC::clean_hydro_event() {
     // Au+Au) for the rest of the run.  set_grid_infomatioin() reserves again
     // at the start of each run.
     decltype(lattice_ideal)().swap(lattice_ideal);
+    released_bytes_ = 0;
     hydroTauMax = 0.;
     itaumax = 0;
+}
+
+void HydroinfoMUSIC::release_cells_upto(size_t n) {
+#ifdef __linux__
+    if (lattice_ideal.empty()) return;
+    n = std::min(n, lattice_ideal.size());
+    const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+    const uintptr_t base = reinterpret_cast<uintptr_t>(lattice_ideal.data());
+    // whole pages inside [base + released, base + n cells)
+    const uintptr_t from = (base + released_bytes_ + page - 1) & ~(page - 1);
+    const uintptr_t to = (base + n*sizeof(fluidCell_ideal)) & ~(page - 1);
+    if (to > from) {
+        madvise(reinterpret_cast<void *>(from), to - from, MADV_DONTNEED);
+        released_bytes_ = to - base;
+    }
+#else
+    (void) n;
+#endif
 }
 
 void HydroinfoMUSIC::getHydroValues(
@@ -319,6 +340,40 @@ void HydroinfoMUSIC::getHydroValues(
 }
 
 
+// sinh and cosh of a stored cell's eta_s.  A frame holds one value of eta_s per
+// eta slice, and the flat index runs over the slices innermost, so the two
+// libm calls per cell (9e7 of each per 0-10% Au+Au background) are replaced by
+// a per-thread table over the slices that is checked against the value's bits:
+// a slot that holds another value is computed again.  The results are libm's
+// for the same argument, so every cell is bit for bit what it was.
+// MUSIC_ETA_TABLE=0: the two calls per cell, as before (to compare).
+static inline void eta_hyperbolics(const float eta, const int slot,
+                                   double &sinh_eta, double &cosh_eta) {
+    static const bool use_table = [] {
+        const char *e = getenv("MUSIC_ETA_TABLE");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    if (!use_table) {
+        sinh_eta = sinh(eta);
+        cosh_eta = cosh(eta);
+        return;
+    }
+    struct Entry { uint32_t bits; bool set; double sh, ch; };
+    static thread_local Entry table[256] = {};
+    uint32_t bits;
+    memcpy(&bits, &eta, sizeof(bits));
+    Entry &e = table[slot & 255];
+    if (!e.set || e.bits != bits) {
+        e.bits = bits;
+        e.sh = sinh(eta);
+        e.ch = cosh(eta);
+        e.set = true;
+    }
+    sinh_eta = e.sh;
+    cosh_eta = e.ch;
+}
+
+
 void HydroinfoMUSIC::get_fluid_cell_with_index(const int idx,
                                                fluidCell *info) const {
     info->temperature = static_cast<float>(lattice_ideal[idx].temperature);
@@ -327,8 +382,9 @@ void HydroinfoMUSIC::get_fluid_cell_with_index(const int idx,
     double uy   = lattice_ideal[idx].uy;
     double ueta = lattice_ideal[idx].ueta;
     double utau = sqrt(1. + ux*ux + uy*uy + ueta*ueta);
-    double sinh_eta = sinh(lattice_ideal[idx].eta);
-    double cosh_eta = cosh(lattice_ideal[idx].eta);
+    double sinh_eta, cosh_eta;
+    eta_hyperbolics(lattice_ideal[idx].eta, ietamax > 0 ? idx % ietamax : 0,
+                    sinh_eta, cosh_eta);
     double uz = utau*sinh_eta + ueta*cosh_eta;
     double ut = utau*cosh_eta + ueta*sinh_eta;
     info->vx = static_cast<float>(ux/ut);
