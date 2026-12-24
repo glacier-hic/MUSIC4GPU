@@ -55,6 +55,7 @@ class HydroinfoMUSIC {
     std::vector<fluidCell_ideal, DefaultInitAllocator<fluidCell_ideal>>
         lattice_ideal;
     size_t pending_frame_start_ = 0;    // begin_frame .. commit/drop_frame
+    size_t released_bytes_ = 0;         // release_cells_upto: up to here
     pretty_ostream music_message;
 
  public:
@@ -62,6 +63,11 @@ class HydroinfoMUSIC {
     ~HydroinfoMUSIC();      // destructor
 
     void clean_hydro_event();
+    // Give the memory of the first n stored cells back to the system (Linux:
+    // the whole pages among them).  For a reader that copies the store from
+    // the front and then clears it: the cells released read as zero afterwards
+    // and must not be read again.  A no-op elsewhere.
+    void release_cells_upto(size_t n);
     double get_hydro_tau_max() const {return(hydroTauMax);}
     double get_hydro_tau0() const    {return(hydroTau0);}
     double get_hydro_dtau() const    {return(hydroDtau);}

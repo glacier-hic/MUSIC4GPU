@@ -14,6 +14,11 @@
 #include "GPUGrid.h"
 #include "gpu_types.h"
 #include "music_kernels.cuh"
+#include <time.h>
+
+// MUSIC_CUDA_SYNC=poll: the polling interval of music_cuda_stream_sync [us]
+// (0: cudaStreamSynchronize with the device's schedule flag)
+static int g_sync_poll_us = 0;
 
 // Selected device id, shared with GPUGrid_cuda.cu for prefetch hints.
 int g_cuda_device_id = 0;
@@ -142,9 +147,20 @@ bool CUDAPipelines::initialize(const char* /*unused*/) {
         if      (!strcmp(e, "block")) flag = cudaDeviceScheduleBlockingSync;
         else if (!strcmp(e, "yield")) flag = cudaDeviceScheduleYield;
         else if (!strcmp(e, "spin"))  flag = cudaDeviceScheduleSpin;
+        else if (!strcmp(e, "poll")) {
+            // =poll: sleep in short steps and ask the stream whether it is done
+            // (music_cuda_stream_sync), instead of the driver's blocking wait,
+            // which on the GB10 returns ~0.9 ms after the GPU has finished
+            // (measured 2026-12-23: 0.3 .. 1.3 ms, on every substep).  The
+            // device flag stays "block" for the waits that do not come here.
+            flag = cudaDeviceScheduleBlockingSync;
+            int us = 50;
+            if (const char* p = getenv("MUSIC_CUDA_POLL_US")) us = atoi(p);
+            g_sync_poll_us = us > 0 ? us : 50;
+        }
         else if (strcmp(e, "auto"))
             fprintf(stderr, "[MUSIC-GPU] MUSIC_CUDA_SYNC=%s not one of "
-                            "auto|spin|yield|block; using auto\n", e);
+                            "auto|spin|yield|block|poll; using auto\n", e);
         err = cudaSetDeviceFlags(flag);
         if (err != cudaSuccess) {
             fprintf(stderr, "[MUSIC-GPU] cudaSetDeviceFlags(MUSIC_CUDA_SYNC=%s) "
@@ -157,7 +173,8 @@ bool CUDAPipelines::initialize(const char* /*unused*/) {
         cudaGetDeviceFlags(&flags);
         const unsigned int s = flags & cudaDeviceScheduleMask;
         fprintf(stderr, "[MUSIC-GPU] host sync: %s\n",
-                s == cudaDeviceScheduleBlockingSync ? "block"
+                g_sync_poll_us > 0                  ? "poll"
+                : s == cudaDeviceScheduleBlockingSync ? "block"
                 : s == cudaDeviceScheduleYield      ? "yield"
                 : s == cudaDeviceScheduleSpin       ? "spin" : "auto");
     }
@@ -244,10 +261,29 @@ bool CUDAPipelines::initialize(const char* /*unused*/) {
 
 // ── synchronization ─────────────────────────────────────────────────────────
 
+// Wait for a stream.  MUSIC_CUDA_SYNC=poll: cudaStreamQuery every
+// g_sync_poll_us (plus the kernel's timer slack, ~50 us) until the stream is
+// idle; a few system calls per substep instead of a spinning core, and the host
+// continues within ~0.1 ms of the GPU.  Otherwise cudaStreamSynchronize with
+// the device's schedule flag.
+int music_cuda_stream_sync(void* stream_) {
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_);
+    if (g_sync_poll_us > 0) {
+        const struct timespec ts = {0, g_sync_poll_us * 1000L};
+        for (;;) {
+            const cudaError_t q = cudaStreamQuery(stream);
+            if (q == cudaSuccess) return static_cast<int>(cudaSuccess);
+            if (q != cudaErrorNotReady) break;   // an error: the sync reports it
+            nanosleep(&ts, nullptr);
+        }
+    }
+    return static_cast<int>(cudaStreamSynchronize(stream));
+}
+
 void CUDAPipelines::wait() {
     if (!ready_) return;
-    cudaError_t err =
-        cudaStreamSynchronize(static_cast<cudaStream_t>(compute_stream_));
+    cudaError_t err = static_cast<cudaError_t>(
+        music_cuda_stream_sync(compute_stream_));
     if (err != cudaSuccess) {
         fprintf(stderr, "[MUSIC-GPU] cudaStreamSynchronize failed: %s\n",
                 cudaGetErrorString(err));
@@ -311,7 +347,7 @@ void CUDAPipelines::reduce_max(GPUGrid& gpu, double& eps_max, double& rhob_max) 
         gpu.reduce_eps_out, gpu.reduce_rhob_out);
     check_launch("gpu_reduce_max_eps_rhob");
 
-    cudaStreamSynchronize(stream);
+    music_cuda_stream_sync(stream);
     eps_max  = static_cast<double>(*gpu.reduce_eps_out);
     rhob_max = static_cast<double>(*gpu.reduce_rhob_out);
 }
@@ -328,7 +364,7 @@ double CUDAPipelines::reduce_max_edge(GPUGrid& gpu, int fac_x, int fac_y) {
         gpu.reduce_eps_out);
     check_launch("gpu_reduce_max_eps_edge");
 
-    cudaStreamSynchronize(stream);
+    music_cuda_stream_sync(stream);
     return static_cast<double>(*gpu.reduce_eps_out);
 }
 
@@ -377,7 +413,7 @@ bool CUDAPipelines::save_snapshots(GPUGrid& gpu, void* state) {
             dst += n;
         });
     }
-    return ok && cudaStreamSynchronize(stream) == cudaSuccess;
+    return ok && music_cuda_stream_sync(stream) == static_cast<int>(cudaSuccess);
 }
 
 bool CUDAPipelines::restore_snapshots(GPUGrid& gpu, const void* state) {
@@ -393,7 +429,7 @@ bool CUDAPipelines::restore_snapshots(GPUGrid& gpu, const void* state) {
             src += n;
         });
     }
-    return ok && cudaStreamSynchronize(stream) == cudaSuccess;
+    return ok && music_cuda_stream_sync(stream) == static_cast<int>(cudaSuccess);
 }
 
 bool CUDAPipelines::read_state(const void* state, float* host, size_t floats) {
@@ -470,7 +506,7 @@ bool CUDAPipelines::gather_cells(GPUGrid& gpu, const void* kept,
     if (cudaMemcpyAsync(gather_out_host_, gather_out_dev_,
                         out_floats * sizeof(float), cudaMemcpyDeviceToHost,
                         stream) != cudaSuccess) return false;
-    if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+    if (music_cuda_stream_sync(stream) != static_cast<int>(cudaSuccess)) return false;
     std::memcpy(host_curr, gather_out_host_, nf * need * sizeof(float));
     if (kept) {
         std::memcpy(host_kept, gather_out_host_ + nf * need,
@@ -534,7 +570,7 @@ bool CUDAPipelines::pack_evolution_ideal(GPUGrid& gpu, const GPUPackParams& pp,
                             stream) != cudaSuccess) return false;
         src = gpu.evo_pack_host;
     }
-    if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+    if (music_cuda_stream_sync(stream) != static_cast<int>(cudaSuccess)) return false;
     std::memcpy(host_out, src, need * sizeof(float));
     return true;
 }
@@ -767,7 +803,7 @@ long long CUDAPipelines::viscous_check_compare(GPUGrid& gpu) {
     unsigned int n = 0u;
     if (cudaMemcpyAsync(&n, viscous_check_count_, sizeof(n),
                         cudaMemcpyDeviceToHost, stream) != cudaSuccess
-            || cudaStreamSynchronize(stream) != cudaSuccess) return -1;
+            || music_cuda_stream_sync(stream) != static_cast<int>(cudaSuccess)) return -1;
     return static_cast<long long>(n);
 }
 
@@ -805,6 +841,32 @@ bool CUDAPipelines::active_region_reset(GPUGrid& gpu) {
     gpu.active_host_pending = false;   // the copy of the old flags is stale
     cudaMemsetAsync(gpu.active_blk, 1, nblk, stream);
     return true;
+}
+
+void CUDAPipelines::bench_empty_blocks(GPUGrid& gpu,
+                                       const MUSICGridParams& params, int n) {
+    if (!ready_ || !gpu.active_on || !gpu.active_blk || n < 1) return;
+    auto stream = static_cast<cudaStream_t>(compute_stream_);
+    const int nblk = gpu.active_nblk;
+    cudaMemsetAsync(gpu.active_blk, 0, nblk, stream);
+    cudaStreamSynchronize(stream);
+    auto time_us = [&](void (CUDAPipelines::*f)(GPUGrid&, const MUSICGridParams&)) {
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int i = 0; i < n; ++i) (this->*f)(gpu, params);
+        cudaStreamSynchronize(stream);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        return ((t1.tv_sec - t0.tv_sec) * 1e6 + (t1.tv_nsec - t0.tv_nsec) * 1e-3) / n;
+    };
+    const double tw = time_us(&CUDAPipelines::dispatch_w_source);
+    const double ti = time_us(&CUDAPipelines::dispatch_ideal_faces);
+    const double tv = time_us(&CUDAPipelines::dispatch_viscous_fused);
+    fprintf(stderr, "[MUSIC-EMPTY-BENCH] %d blocks, all inactive, %d launches each: "
+                    "w_source %.1f us, ideal_faces %.1f us, viscous_fused %.1f us "
+                    "per launch (sum %.1f us per substep)\n",
+            nblk, n, tw, ti, tv, tw + ti + tv);
+    cudaMemsetAsync(gpu.active_blk, 1, nblk, stream);
+    cudaStreamSynchronize(stream);
 }
 
 void CUDAPipelines::active_region_rebuild(GPUGrid& gpu, float eps_act, int halo) {

@@ -2809,7 +2809,10 @@ __global__ void gpu_reduce_max_eps_rhob(
 // components is non-zero (when qi_source is given).  An active cell sets the
 // flag of every block (bx x by x bz cells, gx x gy blocks per eta layer) that
 // holds a cell within `halo` cells of it.  The stores race only with stores
-// of the same value.
+// of the same value, and a flag that is set already is not stored again: the
+// active cells all write the same few flags (1,815 bytes for 87 x 87 x 60
+// cells), and on an RTX 3090 those stores made this kernel 12 % of the step
+// kernels' time (255 us per call; 37 us on a GB10).  The flags are the same.
 __global__ void gpu_active_mark(
     const float* __restrict__ epsilon,
     const float* __restrict__ qi_source,
@@ -2835,8 +2838,10 @@ __global__ void gpu_active_mark(
     const int z0 = max(ieta - halo, 0) / bz, z1 = min(ieta + halo, Neta - 1) / bz;
     for (int z = z0; z <= z1; ++z)
         for (int y = y0; y <= y1; ++y)
-            for (int x = x0; x <= x1; ++x)
-                active_blk[x + gx * (y + gy * z)] = 1;
+            for (int x = x0; x <= x1; ++x) {
+                unsigned char* const flag = &active_blk[x + gx * (y + gy * z)];
+                if (*flag == 0) *flag = 1;
+            }
 }
 
 // gpu_active_freeze: one thread per cell.  A cell whose block was active

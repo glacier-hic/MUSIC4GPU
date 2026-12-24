@@ -153,6 +153,11 @@ class MUSIC {
         return(hydro_info_ptr->get_fluid_cell_with_index(idx, info));
     }
     void clear_hydro_info_from_memory();
+    //! the first n stored cells have been copied out: their memory back to the
+    //! system (HydroinfoMUSIC::release_cells_upto); they must not be read again
+    void release_hydro_info_upto(size_t n) {
+        if (hydro_info_ptr != nullptr) hydro_info_ptr->release_cells_upto(n);
+    }
 
     long get_number_of_surface_cells() const {
         return(evolve_ptr_->get_number_of_surface_cells());

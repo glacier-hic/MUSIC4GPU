@@ -426,6 +426,17 @@ void Advance::active_region_report() {
                       << 100.*active_frac_max_ << " %)";
         music_message.flush("info");
     }
+#if defined(USE_CUDA)
+    // Diagnostic: what the step kernels cost when every block is inactive
+    if (const char* e = getenv("MUSIC_ACTIVE_EMPTY_BENCH")) {
+        const int n = atoi(e);
+        if (n > 0 && gpu_ready_ && gpu_grid_.active_on && active_rebuilds_ > 0) {
+            MUSICGridParams p;
+            make_gpu_params(1.0, 0, p);
+            GPUPipelines::instance().bench_empty_blocks(gpu_grid_, p, n);
+        }
+    }
+#endif
     active_rebuilds_ = 0;
     active_frac_sum_ = 0.;
     active_frac_min_ = 1.;
@@ -721,7 +732,7 @@ Advance::SourceFillCheck::~SourceFillCheck() {
 // unless it implements get_hydro_energy_source_on_grid(): it then hands over
 // the cells its droplets reach -- a few hundred of the grid's millions -- and
 // only those are written.  The buffer holds the same values either way.
-void Advance::prefill_hydro_source_on_cpu(double tau, int rk_flag,
+bool Advance::prefill_hydro_source_on_cpu(double tau, int rk_flag,
                                           Fields &arenaFieldsCurr,
                                           bool with_main, bool with_jets) {
     bench::Timer _bt("advance.prefill_hydro_source");
@@ -888,6 +899,10 @@ void Advance::prefill_hydro_source_on_cpu(double tau, int rk_flag,
             src_check_.differ += differ;
         }
     }
+    // A loop over all cells and the GPU's string fill may have written any
+    // cell.  The jet source's grid fill wrote src_cells_ and cleared what the
+    // fill before it wrote: with no cell from it the buffer is zero throughout.
+    return loop_all || main_gpu || (jets_on_grid && !src_cells_.empty());
 }
 
 void Advance::fill_hydro_source_all_cells(float* qb, double tau_rk,
@@ -1165,9 +1180,23 @@ bool Advance::try_gpu_advance(double tau, Fields &arenaFieldsPrev,
         && hydro_source_terms_ptr->has_active_sources_current_tau();
     const bool with_jets = flag_add_hydro_source_from_jets_
         && hydro_source_terms_from_jets_ptr_->has_active_sources_current_tau();
+    // A jet source that is active in this step still deposits nothing at most
+    // of its query times: a droplet deposits at one of them, and the source
+    // counts as active for the three steps around it.  The fill then leaves
+    // the buffer zero, and the substep goes on as one without a source: no
+    // add of zeros in the kernel (a read of the whole buffer) and no pass over
+    // it for the active region.  MUSIC_SOURCE_SKIP_EMPTY=0: add it, as before.
+    static const bool skip_empty = [] {
+        const char* e = getenv("MUSIC_SOURCE_SKIP_EMPTY");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    bool any_source = false;
     if (with_main || with_jets) {
-        prefill_hydro_source_on_cpu(tau, rk_flag, arenaFieldsCurr,
-                                    with_main, with_jets);
+        any_source = prefill_hydro_source_on_cpu(tau, rk_flag, arenaFieldsCurr,
+                                                 with_main, with_jets)
+                     || !skip_empty;
+    }
+    if (any_source) {
         p.has_hydro_source = 1;
         p.has_rhob_source  = (DATA.turn_on_rhob == 1) ? 1 : 0;
         // C3: the cells a source deposits in are evolved this substep
