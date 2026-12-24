@@ -18,6 +18,10 @@
 #include "GPUGrid.h"
 #include "gpu_types.h"
 
+// Wait for a CUDA stream as MUSIC_CUDA_SYNC says (poll: see CUDAPipelines.cu);
+// returns the cudaError_t.
+int music_cuda_stream_sync(void* stream);
+
 class CUDAPipelines {
 public:
     static CUDAPipelines& instance();
@@ -145,6 +149,10 @@ public:
     void active_region_rebuild(GPUGrid& gpu, float eps_act, int halo);
     int  active_region_count(GPUGrid& gpu);
     void active_region_add_sources(GPUGrid& gpu, int halo);
+    // Diagnostic (MUSIC_ACTIVE_EMPTY_BENCH=N): the time of the step kernels
+    // when every block is inactive, i.e. what launching the region's empty
+    // blocks costs.  Called at the end of a run; touches no state.
+    void bench_empty_blocks(GPUGrid& gpu, const MUSICGridParams& params, int n);
 
 private:
     CUDAPipelines() = default;

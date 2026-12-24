@@ -426,6 +426,17 @@ void Advance::active_region_report() {
                       << 100.*active_frac_max_ << " %)";
         music_message.flush("info");
     }
+#if defined(USE_CUDA)
+    // Diagnostic: what the step kernels cost when every block is inactive
+    if (const char* e = getenv("MUSIC_ACTIVE_EMPTY_BENCH")) {
+        const int n = atoi(e);
+        if (n > 0 && gpu_ready_ && gpu_grid_.active_on && active_rebuilds_ > 0) {
+            MUSICGridParams p;
+            make_gpu_params(1.0, 0, p);
+            GPUPipelines::instance().bench_empty_blocks(gpu_grid_, p, n);
+        }
+    }
+#endif
     active_rebuilds_ = 0;
     active_frac_sum_ = 0.;
     active_frac_min_ = 1.;
