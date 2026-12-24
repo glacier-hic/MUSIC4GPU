@@ -147,7 +147,9 @@ class Advance {
     // turn_on_QS == 1 — rhoq/rhos sources are not GPU-supported.
     // with_main / with_jets: evaluate the initial-state / jet source; a source
     // left out must be exactly zero this step (has_active_sources_current_tau).
-    void       prefill_hydro_source_on_cpu(double tau, int rk_flag,
+    // Returns false when every entry of the buffer is zero after the fill
+    // (the jet source's droplets each deposit at one query time only).
+    bool       prefill_hydro_source_on_cpu(double tau, int rk_flag,
                                            Fields &arenaFieldsCurr,
                                            bool with_main, bool with_jets);
     // The pre-pass's loop over every cell: writes tau_rk * j^alpha of the
