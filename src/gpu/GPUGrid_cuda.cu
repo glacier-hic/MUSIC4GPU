@@ -22,6 +22,7 @@
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #ifdef _OPENMP
 #include <omp.h>
@@ -91,6 +92,79 @@ static float* alloc_pinned_buf(size_t bytes) {
     return static_cast<float*>(ptr);
 }
 
+// ── the spare grid: buffers kept between runs ────────────────────────────────
+//
+// Every MUSIC run builds a new Evolve and with it a new GPUGrid; the last
+// run's is released just before.  On a discrete GPU that release and the
+// allocation after it unlock and page-lock the snapshots' staging memory
+// (cudaFreeHost, cudaHostAlloc): 0.11 s per leg for 87 x 87 x 60 cells and
+// 0.36 s for 134 x 134 x 80 on an RTX 3090 box (2026-12-23), of a leg of
+// 1 to 1.7 s.  On coherent memory (GB10) it is 0.035 s.
+//
+// release() therefore parks the buffers allocate() made, and the next
+// allocate() of a grid of the same size and memory mode takes them back.  One
+// slot is enough: the instances of a job (background and jet leg) each
+// release right before they allocate again.  A parked grid of another size is
+// freed; the one parked when the process ends is left to the driver.
+//
+// The buffers are handed out as a fresh allocation hands them out: managed
+// memory zero-filled (the sparse source fill relies on a zero qi_source_buf),
+// device memory and the page-locked staging with whatever they held, which
+// cudaMalloc never defined and every run overwrites before it reads.
+//   MUSIC_GPU_GRID_REUSE=0   free and allocate every time, as before
+//   MUSIC_GPU_GRID_POISON=1  (diagnostic) every buffer but qi_source_buf is
+//       filled with 0xFF bytes, NaN floats, before the run: a run that reads
+//       one of them before writing it shows it
+namespace {
+
+struct SpareGrid {
+    bool        valid     = false;
+    bool        coherent  = false;
+    int         ncells    = 0;
+    GPUSnapshot snap[3];
+    float*      scratch[10] = {};   // in the order of allocate()
+    void*       handles[32] = {};
+    int         n_handles = 0;
+};
+SpareGrid g_spare;
+
+bool grid_reuse() {
+    static const bool on = [] {
+        const char* e = getenv("MUSIC_GPU_GRID_REUSE");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return on;
+}
+
+bool grid_poison() {
+    static const bool on = [] {
+        const char* e = getenv("MUSIC_GPU_GRID_POISON");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+
+void free_spare() {
+    if (!g_spare.valid) return;
+    for (GPUSnapshot& s : g_spare.snap) {
+        if (s.epsilon_stage) cudaFreeHost(s.epsilon_stage);
+        if (s.rhob_stage)    cudaFreeHost(s.rhob_stage);
+        if (s.u_stage)       cudaFreeHost(s.u_stage);
+        if (s.Wmunu_stage)   cudaFreeHost(s.Wmunu_stage);
+        if (s.pi_b_stage)    cudaFreeHost(s.pi_b_stage);
+    }
+    for (int i = 0; i < g_spare.n_handles; ++i) {
+        if (g_spare.handles[i]) cudaFree(g_spare.handles[i]);
+    }
+    g_spare = SpareGrid{};
+}
+
+bool fill_bytes(float* ptr, int value, size_t bytes) {
+    return ptr != nullptr && cudaMemset(ptr, value, bytes) == cudaSuccess;
+}
+
+}  // namespace
+
 // ── GPUGrid ──────────────────────────────────────────────────────────────────
 
 bool GPUGrid::alloc_snapshot(GPUSnapshot& s, int Ncells) {
@@ -132,27 +206,104 @@ bool GPUGrid::allocate(int Nx, int Ny, int Neta) {
     n_handles_ = 0;
 
     const size_t nc = static_cast<size_t>(Ncells_);
+    const size_t b1  =                   nc * sizeof(float);
+    const size_t b4  = GPU_U_COMPS     * nc * sizeof(float);
+    const size_t b14 = GPU_WMUNU_COMPS * nc * sizeof(float);
+    GPUSnapshot* snaps[3] = {&snap_prev, &snap_curr, &snap_future};
 
-    bool ok = alloc_snapshot(snap_prev,   Ncells_)
-           && alloc_snapshot(snap_curr,   Ncells_)
-           && alloc_snapshot(snap_future, Ncells_);
+    // a parked grid of another size or memory mode is of no use
+    if (g_spare.valid && !(grid_reuse() && g_spare.ncells == Ncells_
+                           && g_spare.coherent == g_cuda_coherent)) {
+        free_spare();
+    }
 
-    // Scratch / output buffers stay managed in both modes (see file header).
-    dwmn      = alloc_managed_buf(5 * nc * sizeof(float), buf_handles_, n_handles_);
-    qi_out    = alloc_managed_buf(5 * nc * sizeof(float), buf_handles_, n_handles_);
-    uwrhs_out = alloc_managed_buf(5 * nc * sizeof(float), buf_handles_, n_handles_);
-    uprhs_out = alloc_managed_buf(    nc * sizeof(float), buf_handles_, n_handles_);
-    qi_source_buf = alloc_managed_buf(5 * nc * sizeof(float), buf_handles_, n_handles_);
-    theta_buf = alloc_managed_buf(     nc * sizeof(float), buf_handles_, n_handles_);
-    a_buf     = alloc_managed_buf( 4 * nc * sizeof(float), buf_handles_, n_handles_);
-    sigma_buf = alloc_managed_buf(10 * nc * sizeof(float), buf_handles_, n_handles_);
+    bool ok;
+    if (g_spare.valid) {
+        // the last grid's buffers (see "the spare grid" above)
+        for (int i = 0; i < 3; ++i) *snaps[i] = g_spare.snap[i];
+        dwmn            = g_spare.scratch[0];
+        qi_out          = g_spare.scratch[1];
+        uwrhs_out       = g_spare.scratch[2];
+        uprhs_out       = g_spare.scratch[3];
+        qi_source_buf   = g_spare.scratch[4];
+        theta_buf       = g_spare.scratch[5];
+        a_buf           = g_spare.scratch[6];
+        sigma_buf       = g_spare.scratch[7];
+        reduce_eps_out  = g_spare.scratch[8];
+        reduce_rhob_out = g_spare.scratch[9];
+        for (int i = 0; i < g_spare.n_handles; ++i) buf_handles_[i] = g_spare.handles[i];
+        n_handles_ = g_spare.n_handles;
+        g_spare = SpareGrid{};
+        // as fresh managed memory: zero
+        ok = fill_bytes(dwmn, 0, 5 * b1) && fill_bytes(qi_out, 0, 5 * b1)
+          && fill_bytes(uwrhs_out, 0, 5 * b1) && fill_bytes(uprhs_out, 0, b1)
+          && fill_bytes(qi_source_buf, 0, 5 * b1) && fill_bytes(theta_buf, 0, b1)
+          && fill_bytes(a_buf, 0, 4 * b1) && fill_bytes(sigma_buf, 0, 10 * b1)
+          && fill_bytes(reduce_eps_out, 0, sizeof(float))
+          && fill_bytes(reduce_rhob_out, 0, sizeof(float));
+        if (g_cuda_coherent) {
+            for (GPUSnapshot* s : snaps) {
+                ok = ok && fill_bytes(s->epsilon, 0, b1) && fill_bytes(s->rhob, 0, b1)
+                        && fill_bytes(s->u, 0, b4) && fill_bytes(s->Wmunu, 0, b14)
+                        && fill_bytes(s->pi_b, 0, b1);
+            }
+        }
+        if (!ok) {
+            fprintf(stderr, "[MUSIC-GPU] the parked GPU grid could not be "
+                            "cleared: %s\n", cudaGetErrorString(cudaGetLastError()));
+        }
+    } else {
+        ok = alloc_snapshot(snap_prev,   Ncells_)
+          && alloc_snapshot(snap_curr,   Ncells_)
+          && alloc_snapshot(snap_future, Ncells_);
 
-    reduce_eps_out  = alloc_managed_buf(sizeof(float), buf_handles_, n_handles_);
-    reduce_rhob_out = alloc_managed_buf(sizeof(float), buf_handles_, n_handles_);
+        // Scratch / output buffers stay managed in both modes (see file header).
+        dwmn      = alloc_managed_buf(5 * nc * sizeof(float), buf_handles_, n_handles_);
+        qi_out    = alloc_managed_buf(5 * nc * sizeof(float), buf_handles_, n_handles_);
+        uwrhs_out = alloc_managed_buf(5 * nc * sizeof(float), buf_handles_, n_handles_);
+        uprhs_out = alloc_managed_buf(    nc * sizeof(float), buf_handles_, n_handles_);
+        qi_source_buf = alloc_managed_buf(5 * nc * sizeof(float), buf_handles_, n_handles_);
+        theta_buf = alloc_managed_buf(     nc * sizeof(float), buf_handles_, n_handles_);
+        a_buf     = alloc_managed_buf( 4 * nc * sizeof(float), buf_handles_, n_handles_);
+        sigma_buf = alloc_managed_buf(10 * nc * sizeof(float), buf_handles_, n_handles_);
 
-    ok = ok && dwmn && qi_out && uwrhs_out && uprhs_out && qi_source_buf
-            && theta_buf && a_buf && sigma_buf
-            && reduce_eps_out && reduce_rhob_out;
+        reduce_eps_out  = alloc_managed_buf(sizeof(float), buf_handles_, n_handles_);
+        reduce_rhob_out = alloc_managed_buf(sizeof(float), buf_handles_, n_handles_);
+
+        ok = ok && dwmn && qi_out && uwrhs_out && uprhs_out && qi_source_buf
+                && theta_buf && a_buf && sigma_buf
+                && reduce_eps_out && reduce_rhob_out;
+    }
+    n_grid_handles_ = ok ? n_handles_ : 0;
+
+    if (ok && grid_poison()) {
+        // diagnostic: NaN in every float a run has to write before it reads
+        for (GPUSnapshot* s : snaps) {
+            fill_bytes(s->epsilon, 0xFF, b1);
+            fill_bytes(s->rhob, 0xFF, b1);
+            fill_bytes(s->u, 0xFF, b4);
+            fill_bytes(s->Wmunu, 0xFF, b14);
+            fill_bytes(s->pi_b, 0xFF, b1);
+            if (s->epsilon_stage) std::memset(s->epsilon_stage, 0xFF, b1);
+            if (s->rhob_stage)    std::memset(s->rhob_stage, 0xFF, b1);
+            if (s->u_stage)       std::memset(s->u_stage, 0xFF, b4);
+            if (s->Wmunu_stage)   std::memset(s->Wmunu_stage, 0xFF, b14);
+            if (s->pi_b_stage)    std::memset(s->pi_b_stage, 0xFF, b1);
+        }
+        fill_bytes(dwmn, 0xFF, 5 * b1);
+        fill_bytes(qi_out, 0xFF, 5 * b1);
+        fill_bytes(uwrhs_out, 0xFF, 5 * b1);
+        fill_bytes(uprhs_out, 0xFF, b1);
+        fill_bytes(theta_buf, 0xFF, b1);
+        fill_bytes(a_buf, 0xFF, 4 * b1);
+        fill_bytes(sigma_buf, 0xFF, 10 * b1);
+        static bool said = false;
+        if (!said) {
+            said = true;
+            fprintf(stderr, "[MUSIC-GPU] MUSIC_GPU_GRID_POISON=1: the grid's "
+                            "buffers start as NaN (diagnostic)\n");
+        }
+    }
 
     allocated_ = ok;
     return ok;
@@ -199,6 +350,36 @@ bool GPUGrid::upload_eos(const float* P_data, const float* dPde_data,
 }
 
 void GPUGrid::release() {
+    // Park the buffers allocate() made for the next grid of this size (see
+    // "the spare grid" above): the snapshots with their staging, the scratch
+    // buffers and their handles.  What was allocated later (the EOS tables, the
+    // pack scratch, the active region's flags) is freed below as always.
+    if (allocated_ && n_grid_handles_ > 0 && grid_reuse() && !g_spare.valid) {
+        g_spare.valid    = true;
+        g_spare.coherent = (snap_prev.epsilon_stage == nullptr);
+        g_spare.ncells   = Ncells_;
+        g_spare.snap[0]  = snap_prev;
+        g_spare.snap[1]  = snap_curr;
+        g_spare.snap[2]  = snap_future;
+        g_spare.scratch[0] = dwmn;
+        g_spare.scratch[1] = qi_out;
+        g_spare.scratch[2] = uwrhs_out;
+        g_spare.scratch[3] = uprhs_out;
+        g_spare.scratch[4] = qi_source_buf;
+        g_spare.scratch[5] = theta_buf;
+        g_spare.scratch[6] = a_buf;
+        g_spare.scratch[7] = sigma_buf;
+        g_spare.scratch[8] = reduce_eps_out;
+        g_spare.scratch[9] = reduce_rhob_out;
+        for (int i = 0; i < n_grid_handles_; ++i) {
+            g_spare.handles[i] = buf_handles_[i];
+            buf_handles_[i] = nullptr;
+        }
+        g_spare.n_handles = n_grid_handles_;
+        snap_prev = snap_curr = snap_future = GPUSnapshot{};   // staging parked too
+    }
+    n_grid_handles_ = 0;
+
     // Pinned host staging (discrete path) frees with cudaFreeHost — handle it
     // before the cudaFree handle sweep and the snapshot reset.  All staging
     // pointers live across the three snapshot structs (rotation only permutes

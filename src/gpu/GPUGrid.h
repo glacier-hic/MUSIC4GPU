@@ -234,4 +234,7 @@ private:
     // Leave headroom for upcoming Phase-2 buffers (eos_T, eos_s, ...).
     void* buf_handles_[32];
     int   n_handles_ = 0;
+    // CUDA: how many of them allocate() made (the snapshots and the scratch
+    // buffers); release() can park those for the next grid of the same size
+    int   n_grid_handles_ = 0;
 };
